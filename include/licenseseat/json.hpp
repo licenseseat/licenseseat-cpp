@@ -1125,16 +1125,18 @@ struct ApiError {
 
 /// Convert API error code to ErrorCode enum
 [[nodiscard]] inline ErrorCode error_code_to_error_code(const std::string& code) {
-    // Map common API error codes to our ErrorCode enum
+    // Map common API error codes to our ErrorCode enum. The server sends the
+    // license-state codes as `expired`, `revoked`, `suspended` and
+    // `not_active`; the `license_*` spellings are kept for older servers.
     if (code == "license_not_found")
         return ErrorCode::LicenseNotFound;
-    if (code == "license_expired")
+    if (code == "expired" || code == "license_expired")
         return ErrorCode::LicenseExpired;
-    if (code == "license_revoked")
+    if (code == "revoked" || code == "license_revoked")
         return ErrorCode::LicenseRevoked;
-    if (code == "license_suspended")
+    if (code == "suspended" || code == "license_suspended")
         return ErrorCode::LicenseSuspended;
-    if (code == "license_not_active")
+    if (code == "not_active" || code == "license_not_active")
         return ErrorCode::LicenseNotActive;
     if (code == "license_not_started")
         return ErrorCode::LicenseNotStarted;
@@ -1150,7 +1152,7 @@ struct ApiError {
         return ErrorCode::ProductNotFound;
     if (code == "release_not_found")
         return ErrorCode::ReleaseNotFound;
-    if (code == "missing_parameter")
+    if (code == "parameter_missing" || code == "missing_parameter")
         return ErrorCode::MissingParameter;
     if (code == "invalid_parameter")
         return ErrorCode::InvalidParameter;
@@ -1160,7 +1162,7 @@ struct ApiError {
         return ErrorCode::ValidationFailed;
     if (code == "unauthorized")
         return ErrorCode::AuthenticationFailed;
-    if (code == "forbidden")
+    if (code == "missing_scope" || code == "forbidden")
         return ErrorCode::PermissionDenied;
     if (code == "signing_not_configured")
         return ErrorCode::SigningNotConfigured;

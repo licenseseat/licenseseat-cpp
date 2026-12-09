@@ -757,6 +757,18 @@ TEST(JsonErrorCodeMappingTest, ErrorCodeToErrorCode) {
     EXPECT_EQ(error_code_to_error_code("unknown_code"), ErrorCode::Unknown);
 }
 
+// The codes the server actually sends (license_seat's LicenseValidator reasons
+// and API error handlers). The license_* spellings above are never sent.
+TEST(JsonErrorCodeMappingTest, ServerSentCodesMapToTheirErrorCode) {
+    EXPECT_EQ(error_code_to_error_code("expired"), ErrorCode::LicenseExpired);
+    EXPECT_EQ(error_code_to_error_code("revoked"), ErrorCode::LicenseRevoked);
+    EXPECT_EQ(error_code_to_error_code("suspended"), ErrorCode::LicenseSuspended);
+    EXPECT_EQ(error_code_to_error_code("not_active"), ErrorCode::LicenseNotActive);
+    EXPECT_EQ(error_code_to_error_code("device_not_activated"), ErrorCode::DeviceNotActivated);
+    EXPECT_EQ(error_code_to_error_code("parameter_missing"), ErrorCode::MissingParameter);
+    EXPECT_EQ(error_code_to_error_code("missing_scope"), ErrorCode::PermissionDenied);
+}
+
 // ==================== Request Body Builder Tests ====================
 
 TEST(JsonRequestBuilderTest, BuildValidateRequest) {
