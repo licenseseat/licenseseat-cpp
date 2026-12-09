@@ -4,6 +4,17 @@ All notable changes to the LicenseSeat C++ SDK will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- API errors now map to their `ErrorCode` for the codes the server actually sends.
+  `error_code_to_error_code` only knew `license_expired`, `license_revoked`,
+  `license_suspended`, `license_not_active`, `missing_parameter` and `forbidden`,
+  which the server never sends, so an activation refused as `expired`, `revoked`,
+  `suspended` or `not_active` came back as `ErrorCode::ValidationFailed` (from the
+  422 status) instead of `LicenseExpired`, `LicenseRevoked`, `LicenseSuspended` or
+  `LicenseNotActive`. `parameter_missing` now maps to `MissingParameter` and
+  `missing_scope` to `PermissionDenied`. The old spellings still map.
+
 ## [0.8.0] - 2026-11-06
 
 ### Added
