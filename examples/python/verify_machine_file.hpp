@@ -1,10 +1,9 @@
 #pragma once
 
 #include <licenseseat/json.hpp>
-#include <licenseseat/licenseseat.hpp>
+#include "../../src/verify_machine_file.hpp"
 
 #include <cstdint>
-#include <ctime>
 #include <istream>
 #include <string>
 
@@ -32,26 +31,13 @@ inline bool verify_machine_file(std::istream& input) noexcept {
         if (!days.is_number_unsigned() || days == 0 || days > 36500)
             return false;
 
-        licenseseat::Config config;
-        config.product_slug = request.at("product_slug").get<std::string>();
-        config.device_id = request.at("fingerprint").get<std::string>();
-        config.telemetry_enabled = false;
-        licenseseat::MachineFile file;
-        file.certificate = request.at("certificate").get<std::string>();
-        if (file.certificate.empty())
-            return false;
-
-        licenseseat::Client client(config);
-        const auto verified = client.verify_machine_file(
-            file, request.at("signing_public_key").get<std::string>(),
-            request.at("license_key").get<std::string>(), config.device_id);
-        if (!verified.is_ok() || !verified.value().valid || !verified.value().payload)
-            return false;
-
-        const auto& payload = *verified.value().payload;
-        const auto now = static_cast<std::int64_t>(std::time(nullptr));
-        return payload.license && payload.license->is_valid() && now >= payload.nbf &&
-               now - payload.iat < days.get<std::int64_t>() * 86400;
+        return licenseseat::detail::verify_local_machine_file(
+            request.at("certificate").get_ref<const std::string&>(),
+            request.at("product_slug").get_ref<const std::string&>(),
+            request.at("fingerprint").get_ref<const std::string&>(),
+            request.at("license_key").get_ref<const std::string&>(),
+            request.at("signing_public_key").get_ref<const std::string&>(),
+            days.get<std::int64_t>());
     } catch (...) {
         // Never emit keys, certificate content or parser diagnostics.
         return false;

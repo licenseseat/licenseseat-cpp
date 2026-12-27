@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.14)
 
+if(POLICY CMP0091)
+    cmake_policy(SET CMP0091 NEW) # Allow an explicit static MSVC runtime for the C DLL.
+endif()
+
 project(licenseseat
     VERSION 0.9.0
     DESCRIPTION "C++ SDK for LicenseSeat licensing API"
@@ -18,6 +22,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Options
 option(LICENSESEAT_BUILD_TESTS "Build tests" ON)
 option(LICENSESEAT_BUILD_EXAMPLES "Build examples" ON)
+option(LICENSESEAT_BUILD_C_API "Build the shared C binding" OFF)
 option(LICENSESEAT_ENABLE_CLANG_TIDY "Enable clang-tidy" OFF)
 
 # Compiler warnings
@@ -116,6 +121,12 @@ set_target_properties(licenseseat PROPERTIES
     PUBLIC_HEADER "include/licenseseat/licenseseat.hpp"
 )
 
+include(GNUInstallDirs)
+if(LICENSESEAT_BUILD_C_API)
+    set_target_properties(licenseseat PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    add_subdirectory(bindings/c)
+endif()
+
 # Tests
 if(LICENSESEAT_BUILD_TESTS)
     enable_testing()
@@ -128,7 +139,6 @@ if(LICENSESEAT_BUILD_EXAMPLES)
 endif()
 
 # Installation
-include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 install(TARGETS licenseseat

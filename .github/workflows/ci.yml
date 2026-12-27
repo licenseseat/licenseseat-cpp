@@ -58,6 +58,7 @@ jobs:
           cmake -S . -B build \
             -G Ninja \
             -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
+            -DLICENSESEAT_BUILD_C_API=ON \
             -DLICENSESEAT_BUILD_TESTS=ON \
             -DLICENSESEAT_BUILD_EXAMPLES=ON
 
@@ -76,6 +77,12 @@ jobs:
             -DCMAKE_PREFIX_PATH="$PWD/package"
           cmake --build package-consumer-build
           ./package-consumer-build/licenseseat_package_consumer
+          cmake -S tests/c-consumer -B c-consumer-build \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
+            -DCMAKE_PREFIX_PATH="$PWD/package"
+          cmake --build c-consumer-build
+          ./c-consumer-build/licenseseat_c_consumer
 
   macos:
     name: macOS (${{ matrix.os }})
@@ -140,6 +147,30 @@ jobs:
 
       - name: Test
         run: ctest --test-dir build --output-on-failure -C ${{ env.BUILD_TYPE }} --parallel 2
+
+  windows-c:
+    name: Windows C DLL (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86, x64]
+    needs: dependency-audit
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      VCPKG_BINARY_SOURCES: clear
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup pinned vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgGitCommitId: ea1a7396b05637a53bf23c078647ecc0edee4b80
+
+      - name: Build, inspect and consume the Windows C archive
+        run: python scripts/build-windows-c.py ${{ matrix.arch }}
 
   conan-package:
     name: Conan package consumer

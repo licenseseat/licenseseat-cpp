@@ -259,6 +259,13 @@ python3 scripts/amalgamate.py > dist/licenseseat_single.hpp
 
 ## Installation
 
+### Windows DLL for Delphi, VB6 and C
+
+The optional [C binding](bindings/c/README.md) provides seven undecorated
+exports, including local machine-file verification. Choose the DLL by process
+architecture. VB6 uses x86. The Windows C archives include the C header, import
+library and ready-to-import Delphi and VB6 declarations.
+
 ### CMake (FetchContent)
 
 ```cmake

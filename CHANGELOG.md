@@ -6,6 +6,7 @@ All notable changes to the LicenseSeat C++ SDK will be documented in this file.
 
 ### Added
 
+- The optional C binding provides a Windows DLL for x86 and x64, C and Delphi declarations, a VB6 module and a local machine-file verifier. The C++ library and single-header distribution keep their existing interfaces.
 - `activate_with_details` and `activate_with_details_async` expose the server's optional activation error code per call. The `activation:error` event keeps its message and adds a validated `code` when present. Both JUCE adapters offer detailed callbacks. Existing activation signatures, result layouts and error values are unchanged.
 
 ### Fixed

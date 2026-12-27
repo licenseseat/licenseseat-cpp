@@ -1,3 +1,8 @@
+#ifdef LICENSESEAT_TEST_C_API
+#include "../bindings/c/client.hpp"
+#include <licenseseat/licenseseat.h>
+#endif
+
 #include "../examples/python/verify_machine_file.hpp"
 #include "PicoSHA2/picosha2.h"
 #include "test_signing.hpp"
@@ -406,6 +411,8 @@ class CustomerWorkflowReview : public ClientTest {
                 {"license", {{"object", "license"}, {"key", "KEY-123"},
                     {"status", "active"}, {"mode", "hardware_locked"}, {"plan_key", "pro"},
                     {"seat_limit", 1}, {"active_seats", 1},
+                    {"active_entitlements", nlohmann::json::array({
+                        {{"key", "export"}}, {{"key", "expired"}, {"expires_at", 1}}})},
                     {"product", {{"slug", "test_product"}, {"name", "Test Product"}}}}},
                 {"activation", {{"object", "activation"}, {"id", id_},
                     {"license_key", "KEY-123"}, {"fingerprint", config_.device_id},
@@ -495,6 +502,80 @@ class CustomerWorkflowReview : public ClientTest {
         EXPECT_FALSE(storage.get_machine_file().has_value());
     }
 };
+
+#ifdef LICENSESEAT_TEST_C_API
+TEST_F(CustomerWorkflowReview, CBindingRequiresCurrentValidationForEntitlements) {
+    // Only this test fixture supplies a loopback URL. The public init function
+    // always uses the normal TLS endpoint, with no URL or verification override.
+    config_.storage_path.clear();
+    config_.offline_fallback_mode = OfflineFallbackMode::Disabled;
+    config_.telemetry_enabled = false;
+    licenseseat_client client(config_);
+    licenseseat_client other(config_);
+    const auto feature = [&] { return licenseseat_check_entitlement(&client, "export", 6); };
+
+    EXPECT_EQ(licenseseat_activate(&client, "KEY-123", 7), LICENSESEAT_OK);
+    EXPECT_EQ(feature(), LICENSESEAT_DENIED);
+    ASSERT_EQ(licenseseat_validate(&client, "KEY-123", 7), LICENSESEAT_OK);
+    EXPECT_EQ(feature(), LICENSESEAT_OK);
+    EXPECT_EQ(licenseseat_check_entitlement(&other, "export", 6), LICENSESEAT_DENIED);
+    EXPECT_EQ(licenseseat_check_entitlement(&client, "missing", 7), LICENSESEAT_DENIED);
+    EXPECT_EQ(licenseseat_check_entitlement(&client, "expired", 7), LICENSESEAT_DENIED);
+
+    EXPECT_EQ(licenseseat_validate(&client, "ANOTHER", 7), LICENSESEAT_INVALID_RESPONSE);
+    EXPECT_EQ(feature(), LICENSESEAT_DENIED);
+    ASSERT_EQ(licenseseat_validate(&client, "KEY-123", 7), LICENSESEAT_OK);
+    EXPECT_EQ(licenseseat_validate(&client, nullptr, 7), LICENSESEAT_INVALID_INPUT);
+    EXPECT_EQ(feature(), LICENSESEAT_DENIED);
+
+    ASSERT_EQ(licenseseat_validate(&client, "KEY-123", 7), LICENSESEAT_OK);
+    deny_status_ = 200;
+    EXPECT_EQ(licenseseat_validate(&client, "KEY-123", 7), LICENSESEAT_DENIED);
+    EXPECT_EQ(feature(), LICENSESEAT_DENIED);
+    deny_status_ = 0;
+    ASSERT_EQ(licenseseat_validate(&client, "KEY-123", 7), LICENSESEAT_OK);
+    EXPECT_EQ(licenseseat_deactivate(&client, "KEY-123", 7), LICENSESEAT_OK);
+    EXPECT_EQ(feature(), LICENSESEAT_DENIED);
+
+    set_activation_error(R"({"error":{"code":"seat_limit_exceeded","message":"Full"}})");
+    EXPECT_EQ(licenseseat_activate(&client, "KEY-123", 7), LICENSESEAT_SEAT_LIMIT);
+    set_activation_error(R"({"error":{"code":"device_already_activated","message":"Used"}})");
+    EXPECT_EQ(licenseseat_activate(&client, "KEY-123", 7), LICENSESEAT_ALREADY_ACTIVATED);
+    EXPECT_EQ(feature(), LICENSESEAT_DENIED);
+}
+
+TEST(CBinding, MachineFileRequiresPinnedIdentityAndAgeLimit) {
+    std::string pin;
+    const auto file = build_test_machine_file("TEST-KEY", "fixture-device", &pin);
+    const auto verify = [](const std::string& cert, const std::string& product,
+                           const std::string& device, const std::string& key,
+                           const std::string& public_key, int32_t days) {
+        return licenseseat_verify_machine_file(
+            cert.data(), static_cast<int32_t>(cert.size()),
+            product.data(), static_cast<int32_t>(product.size()),
+            device.data(), static_cast<int32_t>(device.size()),
+            key.data(), static_cast<int32_t>(key.size()),
+            public_key.data(), static_cast<int32_t>(public_key.size()), days);
+    };
+    const auto& cert = file.certificate;
+    EXPECT_EQ(verify(cert, "test_product", "fixture-device", "TEST-KEY", pin, 1), LICENSESEAT_OK);
+    EXPECT_EQ(verify(cert, "other", "fixture-device", "TEST-KEY", pin, 1), LICENSESEAT_DENIED);
+    EXPECT_EQ(verify(cert, "test_product", "other", "TEST-KEY", pin, 1), LICENSESEAT_DENIED);
+    EXPECT_EQ(verify(cert, "test_product", "fixture-device", "other", pin, 1), LICENSESEAT_DENIED);
+    EXPECT_EQ(verify(cert, "test_product", "fixture-device", "TEST-KEY", "wrong", 1),
+              LICENSESEAT_DENIED);
+    for (int32_t days : {-1, 0, 36501}) {
+        EXPECT_EQ(verify(cert, "test_product", "fixture-device", "TEST-KEY", pin, days),
+                  LICENSESEAT_INVALID_INPUT);
+    }
+    const auto old = build_test_machine_file("TEST-KEY", "fixture-device", &pin, kTestSigningSeed,
+                                             std::time(nullptr) - 86500);
+    EXPECT_EQ(verify(old.certificate, "test_product", "fixture-device", "TEST-KEY", pin, 2),
+              LICENSESEAT_OK);
+    EXPECT_EQ(verify(old.certificate, "test_product", "fixture-device", "TEST-KEY", pin, 1),
+              LICENSESEAT_DENIED);
+}
+#endif
 
 TEST_F(CustomerWorkflowReview, ActivationDetailsKeepDistinctCodesAndLegacyResults) {
     config_.offline_fallback_mode = OfflineFallbackMode::Disabled;
