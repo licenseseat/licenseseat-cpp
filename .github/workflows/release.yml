@@ -87,7 +87,7 @@ jobs:
               return licenseseat::crypto::base64_decode(encoded) == input ? 0 : 1;
           }
           EOF
-          g++ -std=c++17 \
+          g++ -std=c++17 -Werror=subobject-linkage \
             -DCPPHTTPLIB_OPENSSL_SUPPORT \
             -I. -Ideps \
             "${RUNNER_TEMP}/test.cpp" \
@@ -276,6 +276,38 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  build-windows-c:
+    name: Windows C DLL (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86, x64]
+    needs: validate-release
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      VCPKG_BINARY_SOURCES: clear
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup pinned vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgGitCommitId: ea1a7396b05637a53bf23c078647ecc0edee4b80
+
+      - name: Build, inspect and consume the Windows C archive
+        run: python scripts/build-windows-c.py ${{ matrix.arch }}
+
+      - name: Upload validated Windows C archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-c-${{ matrix.arch }}
+          path: licenseseat-c-windows-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 1
+
   create-release:
     name: Attest and create release
     needs:
@@ -285,6 +317,7 @@ jobs:
       - build-macos-intel
       - build-macos-arm
       - build-windows-x64
+      - build-windows-c
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -309,13 +342,17 @@ jobs:
           install -m 0644 artifacts/macos-intel/licenseseat-macos-intel.tar.gz release/
           install -m 0644 artifacts/macos-arm64/licenseseat-macos-arm64.tar.gz release/
           install -m 0644 artifacts/windows-x64/licenseseat-windows-x64.zip release/
-          test "$(find release -maxdepth 1 -type f | wc -l)" -eq 5
+          install -m 0644 artifacts/windows-c-x86/licenseseat-c-windows-x86.zip release/
+          install -m 0644 artifacts/windows-c-x64/licenseseat-c-windows-x64.zip release/
+          test "$(find release -maxdepth 1 -type f | wc -l)" -eq 7
           (cd release && sha256sum \
             licenseseat_single.hpp \
             licenseseat-linux-x64.tar.gz \
             licenseseat-macos-intel.tar.gz \
             licenseseat-macos-arm64.tar.gz \
-            licenseseat-windows-x64.zip > SHA256SUMS)
+            licenseseat-windows-x64.zip \
+            licenseseat-c-windows-x86.zip \
+            licenseseat-c-windows-x64.zip > SHA256SUMS)
           (cd release && sha256sum -c SHA256SUMS)
 
       - name: Attest release provenance
@@ -339,12 +376,17 @@ jobs:
             release/licenseseat-macos-intel.tar.gz
             release/licenseseat-macos-arm64.tar.gz
             release/licenseseat-windows-x64.zip
+            release/licenseseat-c-windows-x86.zip
+            release/licenseseat-c-windows-x64.zip
             release/SHA256SUMS
           body: |
             ## Installation
 
             The single-header and prebuilt archives are attached to this release.
             Verify downloads with `SHA256SUMS` or GitHub's artifact attestation.
+
+            The Windows C archives contain a standalone DLL and C header.
+            Match the archive architecture to the application process. VB6 uses x86.
 
             The full SDK requires C++17 and OpenSSL. Direct single-header builds
             also need the vendored-compatible nlohmann/json and cpp-httplib

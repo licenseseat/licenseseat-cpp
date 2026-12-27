@@ -18,6 +18,19 @@ Copy `integrations/unreal/LicenseSeat` into the project's `Plugins` directory an
 
 ## Usage
 
+Declare the callback on a reflected class. For example, inside
+`AMyGameMode` in your header, include `LicenseSeatTypes.h` before your
+generated header and declare the member below.
+
+```cpp
+// In the class declaration
+UFUNCTION()
+void OnLicenseChecked(const FLicenseValidationResult& Result);
+```
+
+Bind that member to the dynamic delegate. Use your publishable client key
+and product slug. Supply the license key from your app's private input.
+
 ```cpp
 #include "LicenseSeatSubsystem.h"
 
@@ -26,21 +39,27 @@ void AMyGameMode::BeginPlay()
     Super::BeginPlay();
 
     auto* LicenseSeat = GetGameInstance()->GetSubsystem<ULicenseSeatSubsystem>();
+    if (!LicenseSeat) return;
+
     FLicenseSeatConfig Config;
-    Config.ApiKey = TEXT("your-api-key");
-    Config.ProductSlug = TEXT("your-product");
+    Config.ApiKey = TEXT("pk_test_example");
+    Config.ProductSlug = TEXT("your-game");
     Config.ApiUrl = TEXT("https://licenseseat.com/api/v1");
-    Config.RequestTimeoutSeconds = 30.0f;
-    Config.MaxResponseBytes = 1024 * 1024;
     LicenseSeat->InitializeWithConfig(Config);
 
-    LicenseSeat->ValidateAsync(
-        TEXT("LICENSE-KEY-HERE"),
-        FOnValidationComplete::CreateLambda([](const FLicenseValidationResult& Result)
-        {
-            if (!Result.bValid)
-                UE_LOG(LogTemp, Warning, TEXT("License invalid: %s"), *Result.Reason);
-        }));
+    FOnValidationComplete Callback;
+    Callback.BindDynamic(this, &AMyGameMode::OnLicenseChecked);
+    LicenseSeat->ValidateAsync(TEXT("LICENSE-KEY"), Callback);
+}
+
+void AMyGameMode::OnLicenseChecked(const FLicenseValidationResult& Result)
+{
+    if (!Result.bValid)
+    {
+        // Keep paid features disabled. Offer a retry or activation as appropriate.
+        return;
+    }
+    // Apply the access decision on the game thread.
 }
 ```
 

@@ -36,7 +36,7 @@ using EventSubscription = Subscription;
  * - "license:loaded" - License loaded from cache
  * - "activation:start" - Activation started
  * - "activation:success" - Activation succeeded
- * - "activation:error" - Activation failed
+ * - "activation:error" - String map with "error" and optional validated server "code"
  * - "validation:start" - Validation started
  * - "validation:success" - Validation succeeded (online)
  * - "validation:failed" - Validation failed

@@ -8,7 +8,7 @@
 
 #pragma once
 
-#include "licenseseat/licenseseat.hpp"
+#include "LicenseSeatJuceSession.h"
 
 #include <JuceHeader.h>
 #include <atomic>
@@ -19,19 +19,16 @@
 
 class LicenseSeatJuce {
   private:
-    struct SharedState {
-        explicit SharedState(licenseseat::Config config) : client(std::move(config)) {}
-
-        licenseseat::Client client;
-        std::atomic<bool> valid{false};
-        std::atomic<bool> shuttingDown{false};
-        mutable std::mutex mutex;
-        std::string currentLicenseKey;
-    };
+    using SharedState = licenseseat_juce::Session;
 
   public:
     using ValidationCallback = std::function<void(bool valid, const juce::String& message)>;
     using ActivationCallback = std::function<void(bool success, const juce::String& message)>;
+    using ActivationDetailsCallback = std::function<void(
+        bool success, const juce::String& message, const juce::String& apiErrorCode)>;
+
+    explicit LicenseSeatJuce(licenseseat::Config config)
+        : state(SharedState::create(std::move(config))) {}
 
     LicenseSeatJuce(const juce::String& apiKey, const juce::String& productSlug,
                     const juce::String& apiUrl = "https://licenseseat.com/api/v1") {
@@ -41,7 +38,7 @@ class LicenseSeatJuce {
         config.api_url = apiUrl.toStdString();
         config.timeout_seconds = 10;
         config.max_retries = 1;
-        state = std::make_shared<SharedState>(std::move(config));
+        state = SharedState::create(std::move(config));
     }
 
     ~LicenseSeatJuce() {
@@ -55,23 +52,35 @@ class LicenseSeatJuce {
     LicenseSeatJuce(LicenseSeatJuce&&) = delete;
     LicenseSeatJuce& operator=(LicenseSeatJuce&&) = delete;
 
-    /** Lock-free cached status; safe to call from the audio thread. */
+    /** Cached status. Reads the clock only for grants with an expiry. */
     bool isValid() const noexcept {
-        const auto current = state;
-        return current != nullptr && current->valid.load(std::memory_order_acquire);
+        return state != nullptr && state->active();
     }
 
     juce::String getLicenseKey() const {
         const auto current = state;
         if (current == nullptr)
             return {};
-        const std::lock_guard<std::mutex> lock(current->mutex);
-        return juce::String(current->currentLicenseKey);
+        return juce::String(current->key());
     }
 
     juce::String getDeviceId() const {
         const auto current = state;
         return current == nullptr ? juce::String{} : juce::String(current->client.fingerprint());
+    }
+
+    void restoreAsync(ValidationCallback callback) {
+        const auto current = state;
+        if (!current || current->shuttingDown.load(std::memory_order_acquire))
+            return;
+        const std::weak_ptr<SharedState> weakState = current;
+        current->client.restore_license_async(
+            [current, weakState, callback = std::move(callback)](
+                licenseseat::RestoreResult result) mutable {
+                const bool restored = current->restore(result);
+                postValidationCallback(weakState, std::move(callback), restored,
+                                       juce::String(result.message));
+            });
     }
 
     void validateAsync(const juce::String& licenseKey, ValidationCallback callback) {
@@ -84,7 +93,7 @@ class LicenseSeatJuce {
         current->client.validate_async(
             key, [current, weakState, key, callback = std::move(callback)](
                      licenseseat::Result<licenseseat::ValidationResult> result) mutable {
-                const bool isValid = result.is_ok() && result.value().valid;
+                const bool isValid = current->apply(key, result);
                 juce::String message;
                 if (result.is_error())
                     message = juce::String(result.error_message());
@@ -94,41 +103,47 @@ class LicenseSeatJuce {
                 else
                     message = "License validated successfully";
 
-                if (isValid) {
-                    const std::lock_guard<std::mutex> lock(current->mutex);
-                    current->currentLicenseKey = key;
-                }
-                current->valid.store(isValid, std::memory_order_release);
                 postValidationCallback(weakState, std::move(callback), isValid, message);
             });
     }
 
     void activateAsync(const juce::String& licenseKey, ActivationCallback callback) {
+        activateWithDetailsAsync(
+            licenseKey, [callback = std::move(callback)](bool success, const juce::String& message,
+                                                         const juce::String&) {
+                if (callback)
+                    callback(success, message);
+            });
+    }
+
+    // The code describes only an activation refusal. It stays empty for follow-up validation.
+    void activateWithDetailsAsync(const juce::String& licenseKey, ActivationDetailsCallback callback) {
         const auto current = state;
         if (current == nullptr || current->shuttingDown.load(std::memory_order_acquire))
             return;
         const auto key = licenseKey.toStdString();
         const std::weak_ptr<SharedState> weakState = current;
 
-        current->client.activate_async(
+        current->client.activate_with_details_async(
             key, [current, weakState, key, callback = std::move(callback)](
-                     licenseseat::Result<licenseseat::Activation> result) mutable {
-                if (result.is_error()) {
-                    postActivationCallback(weakState, std::move(callback), false,
-                                           juce::String(result.error_message()));
+                     licenseseat::ActivationDetails details) mutable {
+                auto complete = [callback = std::move(callback),
+                                 code = juce::String(details.api_error_code.value_or(""))](
+                                    bool success, const juce::String& message) {
+                    if (callback)
+                        callback(success, message, code);
+                };
+                if (details.result.is_error()) {
+                    postActivationCallback(weakState, std::move(complete), false,
+                                           juce::String(details.result.error_message()));
                     return;
                 }
 
-                {
-                    const std::lock_guard<std::mutex> lock(current->mutex);
-                    current->currentLicenseKey = key;
-                }
                 current->client.validate_async(
                     key,
-                    [current, weakState, callback = std::move(callback)](
+                    [current, weakState, key, callback = std::move(complete)](
                         licenseseat::Result<licenseseat::ValidationResult> validation) mutable {
-                        const bool valid = validation.is_ok() && validation.value().valid;
-                        current->valid.store(valid, std::memory_order_release);
+                        const bool valid = current->apply(key, validation);
                         const juce::String message =
                             valid
                                 ? juce::String("Activation successful")
@@ -144,11 +159,7 @@ class LicenseSeatJuce {
         if (current == nullptr || current->shuttingDown.load(std::memory_order_acquire))
             return;
 
-        std::string key;
-        {
-            const std::lock_guard<std::mutex> lock(current->mutex);
-            key = current->currentLicenseKey;
-        }
+        const auto key = current->key();
         const std::weak_ptr<SharedState> weakState = current;
         if (key.empty()) {
             postActivationCallback(weakState, std::move(callback), false,
@@ -162,11 +173,8 @@ class LicenseSeatJuce {
             [current, weakState, callback = std::move(callback)](
                 licenseseat::Result<licenseseat::Deactivation> result) mutable {
                 const bool success = result.is_ok();
-                if (success) {
-                    const std::lock_guard<std::mutex> lock(current->mutex);
-                    current->currentLicenseKey.clear();
-                    current->valid.store(false, std::memory_order_release);
-                }
+                if (success)
+                    current->clear();
                 postActivationCallback(weakState, std::move(callback), success,
                                        success ? juce::String("Deactivation successful")
                                                : juce::String(result.error_message()));
@@ -179,9 +187,7 @@ class LicenseSeatJuce {
         if (current == nullptr)
             return;
         current->client.reset();
-        current->valid.store(false, std::memory_order_release);
-        const std::lock_guard<std::mutex> lock(current->mutex);
-        current->currentLicenseKey.clear();
+        current->clear();
     }
 
   private:

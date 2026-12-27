@@ -4,6 +4,70 @@ All notable changes to the LicenseSeat C++ SDK will be documented in this file.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-27
+
+### Upgrading from 0.8.0
+
+- Rebuild applications and plug-ins against matching 0.9 headers and libraries.
+  The layouts of `Config`, `Entitlement`, `ValidationResult` and `Deactivation`
+  changed. Shared builds now use ABI 0.9, and the CMake package checks the
+  requested major and minor version while the SDK is below 1.0.
+- Both [JUCE adapters](integrations/juce/README.md) require the C++17 core and
+  OpenSSL. They now use the same device fingerprint. If an existing installation
+  used the older Standalone identifier, supply its previous ID in
+  `Config::device_id` while migrating to avoid taking another seat.
+- Use one adapter per product per host process. Call `restoreAsync()` after
+  plug-in scanning and keep work that can block off the audio thread. Use
+  `isValid()` for access. A failed recheck can report a transport error, HTTP
+  408 or 5xx while the same unexpired grant remains usable. An explicit denial
+  clears access. An outage never grants access or extends the deadline.
+
+### Added
+
+- The [Windows C binding](bindings/c/README.md) provides separate x86 and x64
+  DLL archives with a C header, import library, VB6 module and Delphi declarations.
+  Match the DLL to the calling process. VB6 uses x86. The seven C functions
+  cover client creation, activation, validation, deactivation, entitlement
+  checks, local machine-file verification and cleanup. The Windows C++ archive
+  remains x64.
+- `activate_with_details` and `activate_with_details_async` expose the optional
+  server error code for one attempt. The original methods remain available.
+  The `activation:error` event keeps its message and adds a validated `code`
+  when available. Both JUCE adapters provide `activateWithDetailsAsync`.
+- Set `Config::software_version` independently of optional telemetry for
+  activation, validation, heartbeats and offline-grant requests. Online
+  entitlements preserve `minimum_version` and `below_version` when supplied.
+- The fourth argument to `checkout_machine_file` requests 0–30 days of grace.
+  Zero requests no grace. Omit the argument for the server default.
+- The [Python example](examples/python/README.md) calls the native verifier
+  locally using a pinned public key.
+
+### Fixed
+
+- A matching deactivation response with HTTP 404 and `activation_not_found`,
+  or the legacy `not_found` and `Activation not found.` pair, reports
+  `already_deactivated` without inventing an activation ID or timestamp.
+  Unrelated or contradictory responses leave the local session intact.
+- Clients sharing a per-user cache coordinate writes. A delayed checkout
+  cannot replace a newer grant with a longer lifetime or more grace. Reset
+  and device release invalidate pending session writes. Use the same SDK
+  version in each process sharing the directory and leave the SDK lock
+  and reset files in place.
+- Restore and offline validation check the requested license and device,
+  report offline status and observe both grant and license expiry. Automatic
+  refresh uses the plan's default lifetime for machine files and optional
+  legacy tokens.
+- A server denial received during an offline callback takes precedence over
+  a pending success. A later successful validation can supersede an unwritable
+  older denial for that session and device. A fresh process still honors the
+  persisted decision.
+- License-state errors including `not_started` now recognize current and
+  legacy spellings. Version denials map to `PermissionDenied`, HTTP 408 to
+  `ConnectionTimeout` and TLS failures to `SSLError`.
+- The single-header build handles GCC linkage warnings. The native examples
+  validate access after activation. SynthDemo can build without GoogleTest
+  and run when no audio device is available.
+
 ## [0.8.0] - 2026-11-06
 
 ### Added

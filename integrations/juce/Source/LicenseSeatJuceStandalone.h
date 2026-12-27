@@ -13,7 +13,7 @@
 
 #pragma once
 
-#include "licenseseat/licenseseat.hpp"
+#include "LicenseSeatJuceSession.h"
 
 #include <JuceHeader.h>
 #include <atomic>
@@ -40,8 +40,14 @@ class LicenseSeatJuceStandalone {
         int seatsTotal = 0;
     };
 
+    struct ActivationDetails {
+        ActivationResult result;
+        juce::String apiErrorCode;
+    };
+
     using ValidationCallback = std::function<void(const ValidationResult& result)>;
     using ActivationCallback = std::function<void(const ActivationResult& result)>;
+    using ActivationDetailsCallback = std::function<void(const ActivationDetails& details)>;
     using SimpleCallback = std::function<void(bool success, const juce::String& message)>;
 
     struct Config {
@@ -57,39 +63,32 @@ class LicenseSeatJuceStandalone {
     };
 
   private:
-    struct SharedState {
-        explicit SharedState(const Config& config) : client(makeCoreConfig(config)) {}
+    using SharedState = licenseseat_juce::Session;
 
-        static licenseseat::Config makeCoreConfig(const Config& source) {
-            licenseseat::Config result;
-            result.api_key = source.apiKey.toStdString();
-            result.product_slug = source.productSlug.toStdString();
-            result.api_url = source.apiUrl.toStdString();
-            result.device_id = generateDeviceId().toStdString();
-            result.timeout_seconds =
-                source.timeoutMs > 0 ? (source.timeoutMs + 999) / 1000 : source.timeoutMs;
-            result.max_retries = source.maxRetries;
-            result.signing_public_key = source.offlinePublicKeyBase64.toStdString();
-            result.max_offline_days = source.maxOfflineDays;
-            result.offline_fallback_mode =
-                source.maxOfflineDays > 0 ? licenseseat::OfflineFallbackMode::NetworkOnly
-                                          : licenseseat::OfflineFallbackMode::Disabled;
-            result.storage_path = source.storagePath.toStdString();
-            result.allow_insecure_http = source.allowInsecureLoopback;
-            return result;
-        }
-
-        licenseseat::Client client;
-        mutable juce::ReadWriteLock stateLock;
-        juce::String currentLicenseKey;
-        ValidationResult cachedResult;
-        std::atomic<bool> valid{false};
-        std::atomic<bool> shuttingDown{false};
-    };
+    static licenseseat::Config makeCoreConfig(const Config& source) {
+        licenseseat::Config result;
+        result.api_key = source.apiKey.toStdString();
+        result.product_slug = source.productSlug.toStdString();
+        result.api_url = source.apiUrl.toStdString();
+        result.timeout_seconds =
+            source.timeoutMs > 0 ? (source.timeoutMs + 999) / 1000 : source.timeoutMs;
+        result.max_retries = source.maxRetries;
+        result.signing_public_key = source.offlinePublicKeyBase64.toStdString();
+        result.max_offline_days = source.maxOfflineDays;
+        result.offline_fallback_mode =
+            source.maxOfflineDays > 0 ? licenseseat::OfflineFallbackMode::NetworkOnly
+                                      : licenseseat::OfflineFallbackMode::Disabled;
+        result.storage_path = source.storagePath.toStdString();
+        result.allow_insecure_http = source.allowInsecureLoopback;
+        return result;
+    }
 
   public:
+    explicit LicenseSeatJuceStandalone(licenseseat::Config config)
+        : state(SharedState::create(std::move(config))) {}
+
     explicit LicenseSeatJuceStandalone(const Config& config)
-        : state(std::make_shared<SharedState>(config)) {}
+        : state(SharedState::create(makeCoreConfig(config))) {}
 
     LicenseSeatJuceStandalone(const juce::String& apiKey, const juce::String& productSlug,
                               const juce::String& apiUrl = "https://licenseseat.com/api/v1") {
@@ -97,7 +96,7 @@ class LicenseSeatJuceStandalone {
         config.apiKey = apiKey;
         config.productSlug = productSlug;
         config.apiUrl = apiUrl;
-        state = std::make_shared<SharedState>(config);
+        state = SharedState::create(makeCoreConfig(config));
     }
 
     ~LicenseSeatJuceStandalone() {
@@ -112,8 +111,7 @@ class LicenseSeatJuceStandalone {
     LicenseSeatJuceStandalone& operator=(LicenseSeatJuceStandalone&&) = delete;
 
     bool isValid() const noexcept {
-        const auto current = state;
-        return current != nullptr && current->valid.load(std::memory_order_acquire);
+        return state != nullptr && state->active();
     }
 
     juce::String getDeviceId() const {
@@ -125,16 +123,26 @@ class LicenseSeatJuceStandalone {
         const auto current = state;
         if (current == nullptr)
             return {};
-        const juce::ScopedReadLock lock(current->stateLock);
-        return current->currentLicenseKey;
+        return juce::String(current->key());
     }
 
     ValidationResult getCachedResult() const {
+        return state ? convert(state->snapshot()) : ValidationResult{};
+    }
+
+    void restoreAsync(ValidationCallback callback) {
         const auto current = state;
-        if (current == nullptr)
-            return {};
-        const juce::ScopedReadLock lock(current->stateLock);
-        return current->cachedResult;
+        if (!canStart(current))
+            return;
+        const std::weak_ptr<SharedState> weakState = current;
+        current->client.restore_license_async(
+            [current, weakState, callback = std::move(callback)](
+                licenseseat::RestoreResult result) mutable {
+                current->restore(result);
+                auto converted = convert(current->snapshot());
+                converted.reason = juce::String(result.message);
+                postValidation(weakState, std::move(callback), std::move(converted));
+            });
     }
 
     void validateAsync(const juce::String& licenseKey, ValidationCallback callback) {
@@ -152,34 +160,43 @@ class LicenseSeatJuceStandalone {
     }
 
     void activateAsync(const juce::String& licenseKey, ActivationCallback callback) {
+        activateWithDetailsAsync(licenseKey, [callback = std::move(callback)](
+                                                 const ActivationDetails& details) {
+            if (callback)
+                callback(details.result);
+        });
+    }
+
+    void activateWithDetailsAsync(const juce::String& licenseKey, ActivationDetailsCallback callback) {
         const auto current = state;
         if (!canStart(current))
             return;
         const auto key = licenseKey.toStdString();
         const std::weak_ptr<SharedState> weakState = current;
-        current->client.activate_async(
+        current->client.activate_with_details_async(
             key, [current, weakState, key, callback = std::move(callback)](
-                     licenseseat::Result<licenseseat::Activation> activation) mutable {
-                if (activation.is_error()) {
-                    ActivationResult converted;
-                    converted.message = juce::String(activation.error_message());
+                     licenseseat::ActivationDetails activation) mutable {
+                if (activation.result.is_error()) {
+                    ActivationDetails converted;
+                    converted.result.message = juce::String(activation.result.error_message());
+                    converted.apiErrorCode = juce::String(activation.api_error_code.value_or(""));
                     postActivation(weakState, std::move(callback), std::move(converted));
                     return;
                 }
 
-                const auto activationId = activation.value().id();
+                const auto activationId = activation.result.value().id();
                 current->client.validate_async(
                     key,
                     [current, weakState, activationId, callback = std::move(callback),
                      key](licenseseat::Result<licenseseat::ValidationResult> validation) mutable {
                         const auto convertedValidation = applyValidation(current, key, validation);
-                        ActivationResult converted;
-                        converted.success = convertedValidation.valid;
-                        converted.message = converted.success
-                                                ? juce::String("Activation successful")
-                                                : convertedValidation.reason;
-                        converted.activationId = juce::String(activationId);
-                        populateSeats(current, converted);
+                        ActivationDetails converted;
+                        converted.result.success = convertedValidation.valid;
+                        converted.result.message = converted.result.success
+                                                       ? juce::String("Activation successful")
+                                                       : convertedValidation.reason;
+                        converted.result.activationId = juce::String(activationId);
+                        populateSeats(current, converted.result);
                         postActivation(weakState, std::move(callback), std::move(converted));
                     });
             });
@@ -189,11 +206,7 @@ class LicenseSeatJuceStandalone {
         const auto current = state;
         if (!canStart(current))
             return;
-        juce::String key;
-        {
-            const juce::ScopedReadLock lock(current->stateLock);
-            key = current->currentLicenseKey;
-        }
+        const auto key = juce::String(current->key());
         const std::weak_ptr<SharedState> weakState = current;
         if (key.isEmpty()) {
             postSimple(weakState, std::move(callback), false, "No license to deactivate");
@@ -207,7 +220,7 @@ class LicenseSeatJuceStandalone {
                 licenseseat::Result<licenseseat::Deactivation> result) mutable {
                 const bool success = result.is_ok();
                 if (success)
-                    clearState(current);
+                    current->clear();
                 postSimple(weakState, std::move(callback), success,
                            success ? juce::String("Deactivation successful")
                                    : juce::String(result.error_message()));
@@ -253,24 +266,30 @@ class LicenseSeatJuceStandalone {
     }
 
     ActivationResult activate(const juce::String& licenseKey) {
+        return activateWithDetails(licenseKey).result;
+    }
+
+    ActivationDetails activateWithDetails(const juce::String& licenseKey) {
         const auto current = state;
-        ActivationResult converted;
+        ActivationDetails details;
         if (!canStart(current))
-            return converted;
+            return details;
         const auto key = licenseKey.toStdString();
-        const auto activation = current->client.activate(key);
-        if (activation.is_error()) {
-            converted.message = juce::String(activation.error_message());
-            return converted;
+        const auto activation = current->client.activate_with_details(key);
+        auto& converted = details.result;
+        if (activation.result.is_error()) {
+            converted.message = juce::String(activation.result.error_message());
+            details.apiErrorCode = juce::String(activation.api_error_code.value_or(""));
+            return details;
         }
 
         const auto validation = applyValidation(current, key, current->client.validate(key));
         converted.success = validation.valid;
         converted.message =
             converted.success ? juce::String("Activation successful") : validation.reason;
-        converted.activationId = juce::String(activation.value().id());
+        converted.activationId = juce::String(activation.result.value().id());
         populateSeats(current, converted);
-        return converted;
+        return details;
     }
 
     void reset() {
@@ -278,7 +297,7 @@ class LicenseSeatJuceStandalone {
         if (current == nullptr)
             return;
         current->client.reset();
-        clearState(current);
+        current->clear();
     }
 
   private:
@@ -286,54 +305,31 @@ class LicenseSeatJuceStandalone {
         return current != nullptr && !current->shuttingDown.load(std::memory_order_acquire);
     }
 
-    static juce::String generateDeviceId() {
-        juce::Array<juce::MACAddress> macs;
-        juce::MACAddress::findAllAddresses(macs);
-        juce::String combined = juce::SystemStats::getComputerName();
-#if JUCE_MAC
-        combined += "_mac_";
-#elif JUCE_WINDOWS
-        combined += "_win_";
-#else
-        combined += "_linux_";
-#endif
-        if (!macs.isEmpty())
-            combined += macs[0].toString().removeCharacters(":-");
-        for (const auto& identifier : juce::SystemStats::getDeviceIdentifiers())
-            combined += identifier;
-        return juce::SHA256(combined.toUTF8()).toHexString();
+    static ValidationResult convert(const licenseseat::ValidationResult& result) {
+        ValidationResult converted;
+        converted.valid = result.valid;
+        converted.reason = juce::String(result.message.empty() ? result.code : result.message);
+        if (result.valid) {
+            const auto& license = result.license;
+            converted.licensee = juce::String(license.key());
+            converted.licenseType = juce::String(license.plan_key());
+            for (const auto& entry : license.metadata())
+                converted.metadata.set(juce::String(entry.first), juce::String(entry.second));
+            for (const auto& entitlement : license.active_entitlements())
+                converted.entitlements.add(juce::String(entitlement.key));
+        }
+        return converted;
     }
 
     static ValidationResult applyValidation(
         const std::shared_ptr<SharedState>& current, const std::string& requestedKey,
         const licenseseat::Result<licenseseat::ValidationResult>& source) {
+        const bool valid = current->apply(requestedKey, source);
+        if (valid || (source.is_ok() && !source.value().valid))
+            return convert(source.value());
         ValidationResult converted;
-        if (source.is_error()) {
-            converted.reason = juce::String(source.error_message());
-        } else {
-            converted.valid = source.value().valid;
-            converted.reason = juce::String(
-                source.value().message.empty() ? source.value().code : source.value().message);
-            if (converted.valid) {
-                const auto& license = source.value().license;
-                converted.licensee = juce::String(license.key());
-                converted.licenseType = juce::String(license.plan_key());
-                for (const auto& entry : license.metadata())
-                    converted.metadata.set(juce::String(entry.first), juce::String(entry.second));
-                for (const auto& entitlement : license.active_entitlements())
-                    converted.entitlements.add(juce::String(entitlement.key));
-            }
-        }
-
-        {
-            const juce::ScopedWriteLock lock(current->stateLock);
-            current->cachedResult = converted;
-            if (converted.valid)
-                current->currentLicenseKey = juce::String(requestedKey);
-            else
-                current->currentLicenseKey.clear();
-        }
-        current->valid.store(converted.valid, std::memory_order_release);
+        converted.reason = source.is_error() ? juce::String(source.error_message())
+                                             : juce::String("License no longer valid");
         return converted;
     }
 
@@ -344,15 +340,6 @@ class LicenseSeatJuceStandalone {
             return;
         result.seatsUsed = license->active_seats();
         result.seatsTotal = license->seat_limit().value_or(0);
-    }
-
-    static void clearState(const std::shared_ptr<SharedState>& current) {
-        {
-            const juce::ScopedWriteLock lock(current->stateLock);
-            current->currentLicenseKey.clear();
-            current->cachedResult = ValidationResult{};
-        }
-        current->valid.store(false, std::memory_order_release);
     }
 
     template <typename Callback, typename Invoke>
@@ -375,9 +362,9 @@ class LicenseSeatJuceStandalone {
     }
 
     static void postActivation(const std::weak_ptr<SharedState>& weakState,
-                               ActivationCallback callback, ActivationResult result) {
+                               ActivationDetailsCallback callback, ActivationDetails details) {
         post(weakState, std::move(callback),
-             [result = std::move(result)](ActivationCallback& cb) { cb(result); });
+             [details = std::move(details)](ActivationDetailsCallback& cb) { cb(details); });
     }
 
     static void postSimple(const std::weak_ptr<SharedState>& weakState, SimpleCallback callback,

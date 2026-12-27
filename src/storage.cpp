@@ -15,13 +15,34 @@
 #ifndef _WIN32
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #endif
 
 namespace {
 
 constexpr std::uintmax_t MAX_STORAGE_FILE_BYTES = 2 * 1024 * 1024;
+
+// Atomic replacement protects an already-open snapshot. Also exclude a rename
+// while another instance is resolving and opening the same destination. This
+// is separate from CacheCommitLock because a writer's predicate reads the cache.
+std::mutex snapshot_mutex;
+
+bool publish_snapshot(const std::filesystem::path& temporary, const std::filesystem::path& path) {
+    std::lock_guard<std::mutex> lock(snapshot_mutex);
+#ifndef _WIN32
+    return ::rename(temporary.c_str(), path.c_str()) == 0;
+#else
+    return MoveFileExW(temporary.c_str(), path.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#endif
+}
 
 bool safe_storage_name(const std::string& value, std::size_t maximum) {
     return !value.empty() && value.size() <= maximum &&
@@ -49,6 +70,73 @@ bool safe_key_id(const std::string& value) {
                       character == '_' || character == ':' || character == '-';
            });
 }
+
+// Stable per-user, per-prefix lock. Replacing a JSON snapshot changes its
+// inode, so the lock must live separately. Never unlink the lock on reset:
+// another process may already be waiting on the same file. The OS releases
+// ownership on close or process exit. Readers continue to use file snapshots.
+class CacheCommitLock {
+  public:
+    CacheCommitLock(const std::filesystem::path& directory, const std::string& prefix) {
+        const auto path = directory / (prefix + ".lock");
+        std::error_code ec;
+        if (!std::filesystem::is_directory(std::filesystem::symlink_status(directory, ec)) || ec)
+            return;
+#ifndef _WIN32
+        descriptor_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
+                             0600);
+        if (descriptor_ < 0)
+            return;
+        struct stat info{};
+        if (::fstat(descriptor_, &info) != 0 || !S_ISREG(info.st_mode) || info.st_nlink != 1)
+            return;
+        int result;
+        do {
+            result = ::flock(descriptor_, LOCK_EX);
+        } while (result < 0 && errno == EINTR);
+        locked_ = result == 0;
+#else
+        handle_ = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE)
+            return;
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(handle_, &info) || info.nNumberOfLinks != 1 ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))
+            return;
+        OVERLAPPED range{};
+        locked_ = LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &range) != 0;
+#endif
+    }
+
+    ~CacheCommitLock() {
+#ifndef _WIN32
+        if (descriptor_ >= 0)
+            (void)::close(descriptor_);
+#else
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            if (locked_) {
+                OVERLAPPED range{};
+                (void)UnlockFileEx(handle_, 0, 1, 0, &range);
+            }
+            CloseHandle(handle_);
+        }
+#endif
+    }
+
+    CacheCommitLock(const CacheCommitLock&) = delete;
+    CacheCommitLock& operator=(const CacheCommitLock&) = delete;
+    explicit operator bool() const noexcept { return locked_; }
+
+  private:
+    bool locked_ = false;
+#ifndef _WIN32
+    int descriptor_ = -1;
+#else
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#endif
+};
 
 std::string key_id_digest(const std::string& key_id) {
     std::string digest;
@@ -95,7 +183,9 @@ bool FileStorage::ensure_directory() const {
         if (std::filesystem::is_symlink(status))
             return false;
         if (!std::filesystem::exists(status)) {
-            if (!std::filesystem::create_directories(storage_path_))
+            // Another host may create the same per-user directory first.
+            std::filesystem::create_directories(storage_path_);
+            if (!std::filesystem::is_directory(std::filesystem::symlink_status(storage_path_)))
                 return false;
         } else if (!std::filesystem::is_directory(status)) {
             return false;
@@ -163,7 +253,7 @@ bool FileStorage::write_file(const std::filesystem::path& path, const std::strin
             return false;
         }
 
-        if (::rename(temporary.c_str(), path.c_str()) != 0) {
+        if (!publish_snapshot(temporary, path)) {
             std::filesystem::remove(temporary);
             return false;
         }
@@ -202,17 +292,9 @@ bool FileStorage::write_file(const std::filesystem::path& path, const std::strin
         }
 #endif
 
-        std::error_code rename_error;
-        std::filesystem::rename(temporary, path, rename_error);
-#ifdef _WIN32
-        if (rename_error) {
-            std::error_code remove_error;
-            std::filesystem::remove(path, remove_error);
-            rename_error.clear();
-            std::filesystem::rename(temporary, path, rename_error);
-        }
-#endif
-        if (rename_error) {
+        // Never delete the previous verified snapshot to work around an
+        // open reader. A failed replacement leaves that snapshot available.
+        if (!publish_snapshot(temporary, path)) {
             std::filesystem::remove(temporary);
             return false;
         }
@@ -225,13 +307,14 @@ bool FileStorage::write_file(const std::filesystem::path& path, const std::strin
 
 std::optional<std::string> FileStorage::read_file(const std::filesystem::path& path) {
     try {
+        std::unique_lock<std::mutex> snapshot(snapshot_mutex);
         const auto status = std::filesystem::symlink_status(path);
         if (!std::filesystem::exists(status) || std::filesystem::is_symlink(status) ||
             !std::filesystem::is_regular_file(status))
             return std::nullopt;
 
 #ifndef _WIN32
-        const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (descriptor < 0)
             return std::nullopt;
 
@@ -243,6 +326,9 @@ std::optional<std::string> FileStorage::read_file(const std::filesystem::path& p
             return std::nullopt;
         }
 
+        // POSIX keeps the old inode readable after rename. On Windows the
+        // stream must close before another instance can replace the file.
+        snapshot.unlock();
         std::string content(static_cast<std::size_t>(file_status.st_size), '\0');
         std::size_t received = 0;
         while (received < content.size()) {
@@ -301,10 +387,38 @@ std::optional<std::string> FileStorage::read_file(const std::filesystem::path& p
     }
 }
 
+// An activation can be in flight before a local license even exists. Keep a
+// credential-free marker across clear/restart so that an empty slot before
+// and after release cannot be mistaken for an unchanged session.
+std::string FileStorage::reset_marker() {
+    return read_file(storage_path_ / (prefix_ + ".reset")).value_or("");
+}
+
+void FileStorage::mark_reset() noexcept {
+    try {
+        std::random_device random;
+        const auto marker = std::to_string(random()) + "." + std::to_string(random());
+        (void)write_file(storage_path_ / (prefix_ + ".reset"), marker);
+    } catch (...) {
+        // A failed marker write must never prevent removal of cached grants.
+    }
+}
+
 bool FileStorage::set_license(const CachedLicense& license) {
+    return set_license_if(license, {});
+}
+
+bool FileStorage::set_license_if(const CachedLicense& license, const std::function<bool()>& current) {
+    if (!ensure_directory())
+        return false;
+    CacheCommitLock commit(storage_path_, prefix_);
+    if (!commit || (current && !current()))
+        return false;
     std::lock_guard<std::mutex> lock(mutex_);
 
     try {
+        if (license.validation && !license.validation->valid)
+            mark_reset();
         nlohmann::json j;
         j["license_key"] = license.license_key;
         j["device_id"] = license.device_id;
@@ -335,11 +449,8 @@ bool FileStorage::set_license(const CachedLicense& license) {
 
 std::optional<CachedLicense> FileStorage::get_license() {
 #ifdef _WIN32
-    // The C++17 Windows fallback replaces an existing destination via a
-    // remove/rename sequence. Keep same-instance readers serialized with that
-    // sequence. POSIX readers intentionally remain lock-free: rename(2) is
-    // atomic and an already-open descriptor continues to name a complete old
-    // snapshot, so no blocking filesystem read needs to hold the mutex.
+    // Limit conflicts with same-instance Windows writers. POSIX readers
+    // follow a stable descriptor across an atomic replacement.
     std::lock_guard<std::mutex> lock(mutex_);
 #endif
 
@@ -395,13 +506,27 @@ std::optional<CachedLicense> FileStorage::get_license() {
 }
 
 void FileStorage::clear_license() {
+    // Even if locking is unavailable, attempt to remove stale local grants.
+    CacheCommitLock commit(storage_path_, prefix_);
     std::lock_guard<std::mutex> lock(mutex_);
+    if (commit)
+        mark_reset();
     try {
         std::filesystem::remove(get_license_path());
     } catch (...) {}
 }
 
 bool FileStorage::set_offline_token(const OfflineToken& offline) {
+    return set_offline_token_if(offline, {});
+}
+
+bool FileStorage::set_offline_token_if(const OfflineToken& offline,
+                                      const std::function<bool()>& current) {
+    if (!ensure_directory())
+        return false;
+    CacheCommitLock commit(storage_path_, prefix_);
+    if (!commit || (current && !current()))
+        return false;
     std::lock_guard<std::mutex> lock(mutex_);
 
     try {
@@ -429,6 +554,8 @@ std::optional<OfflineToken> FileStorage::get_offline_token() {
 }
 
 void FileStorage::clear_offline_token() {
+    // Even if locking is unavailable, attempt to remove stale local grants.
+    CacheCommitLock commit(storage_path_, prefix_);
     std::lock_guard<std::mutex> lock(mutex_);
     try {
         std::filesystem::remove(get_offline_token_path());
@@ -436,6 +563,16 @@ void FileStorage::clear_offline_token() {
 }
 
 bool FileStorage::set_machine_file(const MachineFile& machine_file) {
+    return set_machine_file_if(machine_file, {});
+}
+
+bool FileStorage::set_machine_file_if(const MachineFile& machine_file,
+                                     const std::function<bool()>& current) {
+    if (!ensure_directory())
+        return false;
+    CacheCommitLock commit(storage_path_, prefix_);
+    if (!commit || (current && !current()))
+        return false;
     std::lock_guard<std::mutex> lock(mutex_);
 
     try {
@@ -508,6 +645,8 @@ std::optional<MachineFile> FileStorage::get_machine_file() {
 }
 
 void FileStorage::clear_machine_file() {
+    // Even if locking is unavailable, attempt to remove stale local grants.
+    CacheCommitLock commit(storage_path_, prefix_);
     std::lock_guard<std::mutex> lock(mutex_);
     try {
         std::filesystem::remove(get_machine_file_path());
@@ -591,8 +730,12 @@ std::optional<double> FileStorage::get_last_seen_timestamp() {
 }
 
 void FileStorage::clear_all() {
+    // Even if locking is unavailable, attempt to remove stale local grants.
+    CacheCommitLock commit(storage_path_, prefix_);
     std::lock_guard<std::mutex> lock(mutex_);
 
+    if (commit)
+        mark_reset();
     try {
         const std::string signing_prefix = prefix_ + "_signing_key_";
         for (const auto& entry : std::filesystem::directory_iterator(storage_path_)) {

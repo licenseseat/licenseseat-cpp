@@ -1,7 +1,11 @@
 cmake_minimum_required(VERSION 3.14)
 
+if(POLICY CMP0091)
+    cmake_policy(SET CMP0091 NEW) # Allow an explicit static MSVC runtime for the C DLL.
+endif()
+
 project(licenseseat
-    VERSION 0.8.0
+    VERSION 0.9.0
     DESCRIPTION "C++ SDK for LicenseSeat licensing API"
     HOMEPAGE_URL "https://github.com/licenseseat/licenseseat-cpp"
     LANGUAGES CXX C
@@ -18,6 +22,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # Options
 option(LICENSESEAT_BUILD_TESTS "Build tests" ON)
 option(LICENSESEAT_BUILD_EXAMPLES "Build examples" ON)
+option(LICENSESEAT_BUILD_C_API "Build the shared C binding" OFF)
 option(LICENSESEAT_ENABLE_CLANG_TIDY "Enable clang-tidy" OFF)
 
 # Compiler warnings
@@ -103,12 +108,24 @@ if(APPLE)
     )
 endif()
 
-# Set library properties
+# Public value types may change layout between 0.x minor releases.
+set(LICENSESEAT_ABI_VERSION "${PROJECT_VERSION_MAJOR}")
+set(LICENSESEAT_PACKAGE_COMPATIBILITY SameMajorVersion)
+if(PROJECT_VERSION_MAJOR EQUAL 0)
+    set(LICENSESEAT_ABI_VERSION "0.${PROJECT_VERSION_MINOR}")
+    set(LICENSESEAT_PACKAGE_COMPATIBILITY SameMinorVersion)
+endif()
 set_target_properties(licenseseat PROPERTIES
     VERSION ${PROJECT_VERSION}
-    SOVERSION ${PROJECT_VERSION_MAJOR}
+    SOVERSION ${LICENSESEAT_ABI_VERSION}
     PUBLIC_HEADER "include/licenseseat/licenseseat.hpp"
 )
+
+include(GNUInstallDirs)
+if(LICENSESEAT_BUILD_C_API)
+    set_target_properties(licenseseat PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    add_subdirectory(bindings/c)
+endif()
 
 # Tests
 if(LICENSESEAT_BUILD_TESTS)
@@ -122,7 +139,6 @@ if(LICENSESEAT_BUILD_EXAMPLES)
 endif()
 
 # Installation
-include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 install(TARGETS licenseseat
@@ -157,7 +173,7 @@ configure_package_config_file(
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/licenseseatConfigVersion.cmake
     VERSION ${PROJECT_VERSION}
-    COMPATIBILITY SameMajorVersion
+    COMPATIBILITY ${LICENSESEAT_PACKAGE_COMPATIBILITY}
 )
 
 install(FILES

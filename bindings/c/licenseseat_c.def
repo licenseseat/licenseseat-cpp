@@ -1,0 +1,9 @@
+LIBRARY licenseseat_c
+EXPORTS
+    licenseseat_init
+    licenseseat_activate
+    licenseseat_validate
+    licenseseat_deactivate
+    licenseseat_check_entitlement
+    licenseseat_verify_machine_file
+    licenseseat_free

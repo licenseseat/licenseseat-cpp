@@ -356,6 +356,25 @@ TEST(HttpClientTransportTest, DoesNotFollowRedirects) {
     EXPECT_EQ(target_hits.load(), 0);
 }
 
+TEST(HttpClientTransportTest, TlsHandshakeIsDistinctFromAnUnreachableServer) {
+    LocalHttpServer local;
+    // A plaintext listener cannot negotiate a TLS session.
+    local.server.set_read_timeout(0, 100000);
+    const int port = local.start();
+    ASSERT_GT(port, 0);
+    licenseseat::Config config;
+    config.api_url = "https://127.0.0.1:" + std::to_string(port);
+    config.api_key = "test_key";
+    config.product_slug = "test-product";
+    config.device_id = "test-device";
+    config.timeout_seconds = 2;
+    config.max_retries = 0;
+    licenseseat::Client client(config);
+    const auto result = client.activate("KEY-123");
+    EXPECT_EQ(result.error_code(), ErrorCode::SSLError) << result.error_message();
+    EXPECT_NE(result.error_message().find("TLS"), std::string::npos);
+}
+
 TEST(HttpClientTransportTest, RequiresBodiesForExpectedJsonSuccesses) {
     LocalHttpServer local;
     local.server.Get("/empty", [](const httplib::Request&, httplib::Response& res) {
@@ -425,6 +444,7 @@ TEST(StatusCodeMappingTest, ClientErrorCodes) {
     EXPECT_EQ(status_code_to_error_code(401), ErrorCode::AuthenticationFailed);
     EXPECT_EQ(status_code_to_error_code(403), ErrorCode::PermissionDenied);
     EXPECT_EQ(status_code_to_error_code(404), ErrorCode::LicenseNotFound);
+    EXPECT_EQ(status_code_to_error_code(408), ErrorCode::ConnectionTimeout);
     EXPECT_EQ(status_code_to_error_code(422), ErrorCode::ValidationFailed);
 }
 

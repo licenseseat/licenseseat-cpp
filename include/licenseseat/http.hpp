@@ -27,6 +27,7 @@ struct Response {
     std::string content_type;
     bool success = false;
     std::string error_message;
+    ErrorCode transport_error = ErrorCode::NetworkError;
 };
 
 /// HTTP request structure
@@ -120,6 +121,8 @@ class HttpClient : public HttpClientInterface {
             return ErrorCode::PermissionDenied;
         case 404:
             return ErrorCode::LicenseNotFound;
+        case 408:
+            return ErrorCode::ConnectionTimeout;
         case 422:
             return ErrorCode::ValidationFailed;
         case 500:

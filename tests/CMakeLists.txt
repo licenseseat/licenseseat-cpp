@@ -28,6 +28,23 @@ target_compile_definitions(licenseseat_tests PRIVATE
 )
 target_link_libraries(licenseseat_tests PRIVATE licenseseat::licenseseat GTest::gtest GTest::gtest_main)
 
+if(LICENSESEAT_BUILD_C_API)
+    # Exercise the adapter with the existing loopback and signed-file fixtures.
+    # The installed C consumer separately tests the actual shared library.
+    target_sources(licenseseat_tests PRIVATE ../bindings/c/api.cpp)
+    target_include_directories(licenseseat_tests PRIVATE ../bindings/c/include)
+    target_compile_definitions(licenseseat_tests PRIVATE LICENSESEAT_C_BUILD LICENSESEAT_TEST_C_API)
+
+    add_executable(licenseseat_c_smoke c-consumer/main.c)
+    target_link_libraries(licenseseat_c_smoke PRIVATE licenseseat::licenseseat_c)
+    if(WIN32)
+        add_custom_command(TARGET licenseseat_c_smoke POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:licenseseat_c>" "$<TARGET_FILE_DIR:licenseseat_c_smoke>")
+    endif()
+    add_test(NAME CBinding.Consumer COMMAND licenseseat_c_smoke)
+endif()
+
 # Register tests with CTest
 include(GoogleTest)
 gtest_discover_tests(licenseseat_tests)
@@ -61,3 +78,19 @@ add_executable(offline_workflow_test offline_workflow_test.cpp)
 target_include_directories(offline_workflow_test SYSTEM PRIVATE ${BUNDLED_DEPS_INCLUDE})
 target_compile_definitions(offline_workflow_test PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
 target_link_libraries(offline_workflow_test PRIVATE licenseseat::licenseseat)
+
+option(LICENSESEAT_BUILD_JUCE_TESTS "Build JUCE adapter tests (requires JUCE)" OFF)
+if(LICENSESEAT_BUILD_JUCE_TESTS)
+    if(NOT TARGET juce::juce_events)
+        find_package(JUCE CONFIG REQUIRED)
+    endif()
+    set(JUCE_ADAPTER_DIR "${CMAKE_CURRENT_LIST_DIR}/../integrations/juce")
+    add_executable(licenseseat_juce_tests "${JUCE_ADAPTER_DIR}/Tests/test_juce.cpp")
+    target_include_directories(licenseseat_juce_tests PRIVATE
+        "${JUCE_ADAPTER_DIR}/Source" "${JUCE_ADAPTER_DIR}/Tests" ${BUNDLED_DEPS_INCLUDE})
+    target_compile_definitions(licenseseat_juce_tests PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT
+        JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1 JUCE_STANDALONE_APPLICATION=1)
+    target_link_libraries(licenseseat_juce_tests PRIVATE licenseseat::licenseseat
+        juce::juce_events GTest::gtest GTest::gtest_main)
+    gtest_discover_tests(licenseseat_juce_tests)
+endif()

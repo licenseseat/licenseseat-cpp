@@ -272,6 +272,11 @@ inline constexpr std::size_t MAX_JSON_STRING_BYTES = 256 * 1024;
         }
     }
 
+    if (j.contains("minimum_version") && !j["minimum_version"].is_null())
+        ent.minimum_version = j["minimum_version"].get<std::string>();
+    if (j.contains("below_version") && !j["below_version"].is_null())
+        ent.below_version = j["below_version"].get<std::string>();
+
     if (j.contains("metadata") && j["metadata"].is_object()) {
         ent.metadata = parse_metadata(j["metadata"]);
     }
@@ -413,6 +418,10 @@ inline constexpr std::size_t MAX_JSON_STRING_BYTES = 256 * 1024;
     for (const auto& ent : license.active_entitlements()) {
         json e;
         e["key"] = ent.key;
+        if (ent.minimum_version)
+            e["minimum_version"] = *ent.minimum_version;
+        if (ent.below_version)
+            e["below_version"] = *ent.below_version;
         if (ent.expires_at.has_value()) {
             e["expires_at"] = format_timestamp(*ent.expires_at);
         } else {
@@ -1125,18 +1134,20 @@ struct ApiError {
 
 /// Convert API error code to ErrorCode enum
 [[nodiscard]] inline ErrorCode error_code_to_error_code(const std::string& code) {
-    // Map common API error codes to our ErrorCode enum
+    // Map common API error codes to our ErrorCode enum. The server sends the
+    // license-state codes as `expired`, `revoked`, `suspended` and
+    // `not_active`; the `license_*` spellings are kept for older servers.
     if (code == "license_not_found")
         return ErrorCode::LicenseNotFound;
-    if (code == "license_expired")
+    if (code == "expired" || code == "license_expired")
         return ErrorCode::LicenseExpired;
-    if (code == "license_revoked")
+    if (code == "revoked" || code == "license_revoked")
         return ErrorCode::LicenseRevoked;
-    if (code == "license_suspended")
+    if (code == "suspended" || code == "license_suspended")
         return ErrorCode::LicenseSuspended;
-    if (code == "license_not_active")
+    if (code == "not_active" || code == "license_not_active")
         return ErrorCode::LicenseNotActive;
-    if (code == "license_not_started")
+    if (code == "not_started" || code == "license_not_started")
         return ErrorCode::LicenseNotStarted;
     if (code == "seat_limit_exceeded")
         return ErrorCode::SeatLimitExceeded;
@@ -1150,7 +1161,7 @@ struct ApiError {
         return ErrorCode::ProductNotFound;
     if (code == "release_not_found")
         return ErrorCode::ReleaseNotFound;
-    if (code == "missing_parameter")
+    if (code == "parameter_missing" || code == "missing_parameter")
         return ErrorCode::MissingParameter;
     if (code == "invalid_parameter")
         return ErrorCode::InvalidParameter;
@@ -1160,7 +1171,9 @@ struct ApiError {
         return ErrorCode::ValidationFailed;
     if (code == "unauthorized")
         return ErrorCode::AuthenticationFailed;
-    if (code == "forbidden")
+    if (code == "missing_scope" || code == "forbidden" || code == "version_not_entitled" ||
+        code == "not_entitled" || code == "product_mismatch" ||
+        code == "floating_not_implemented" || code == "named_user_not_implemented")
         return ErrorCode::PermissionDenied;
     if (code == "signing_not_configured")
         return ErrorCode::SigningNotConfigured;

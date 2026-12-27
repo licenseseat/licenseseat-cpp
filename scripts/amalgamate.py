@@ -6,7 +6,8 @@ This script generates a single-header distribution of the SDK for easy
 integration into projects like VST plugins and Unreal Engine games.
 
 Usage:
-    python scripts/amalgamate.py > dist/licenseseat_single.hpp
+    mkdir -p dist
+    python3 scripts/amalgamate.py > dist/licenseseat_single.hpp
 
 The generated header uses the following pattern:
     - All declarations are in the header
@@ -194,6 +195,7 @@ def generate_header():
  *   1. Include this header in your project
  *   2. In exactly ONE .cpp file, define LICENSESEAT_IMPLEMENTATION before including:
  *
+ *      #define CPPHTTPLIB_OPENSSL_SUPPORT
  *      #define LICENSESEAT_IMPLEMENTATION
  *      #include "licenseseat_single.hpp"
  *
@@ -204,7 +206,7 @@ def generate_header():
  * REQUIREMENTS:
  *   - C++17 compiler
  *   - nlohmann/json (https://github.com/nlohmann/json) - single header
- *   - cpp-httplib (https://github.com/yhirose/cpp-httplib) - single header (optional for offline-only)
+ *   - cpp-httplib (https://github.com/yhirose/cpp-httplib) - required to compile the implementation
  *
  * LICENSE:
  *   MIT License - see https://github.com/licenseseat/licenseseat-cpp

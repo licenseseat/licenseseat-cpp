@@ -1,3 +1,9 @@
+#ifdef LICENSESEAT_TEST_C_API
+#include "../bindings/c/client.hpp"
+#include <licenseseat/licenseseat.h>
+#endif
+
+#include "../examples/python/verify_machine_file.hpp"
 #include "PicoSHA2/picosha2.h"
 #include "test_signing.hpp"
 
@@ -24,6 +30,7 @@
 #include <licenseseat/storage.hpp>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <openssl/evp.h>
 #include <thread>
@@ -125,8 +132,8 @@ std::string build_machine_file_certificate(const std::string& license_key,
 
 MachineFile build_test_machine_file(const std::string& license_key, const std::string& fingerprint,
                                     std::string* public_key_b64_out,
-                                    const std::array<unsigned char, 32>& seed = kTestSigningSeed) {
-    const auto now = std::time(nullptr);
+                                    const std::array<unsigned char, 32>& seed = kTestSigningSeed,
+                                    std::time_t now = std::time(nullptr), int grace_seconds = 3600) {
     const auto license_expiry = now + 86400 * 30;
 
     nlohmann::json payload = {
@@ -138,7 +145,7 @@ MachineFile build_test_machine_file(const std::string& license_key, const std::s
           {"exp", now + 86400},
           {"nbf", now},
           {"ttl", 86400},
-          {"grace_period", 3600},
+          {"grace_period", grace_seconds},
           {"lic", license_key},
           {"license_exp", license_expiry},
           {"kid", "test-kid"}}},
@@ -174,9 +181,42 @@ MachineFile build_test_machine_file(const std::string& license_key, const std::s
     return machine_file;
 }
 
+TEST(PythonMachineFileExample, RequiresPinnedIdentityAndAnActiveMachineFile) {
+    std::string pin;
+    const auto file = build_test_machine_file("TEST-KEY", "fixture-device", &pin);
+    const nlohmann::json request = {{"certificate", file.certificate},
+                                    {"product_slug", "test_product"},
+                                    {"license_key", "TEST-KEY"},
+                                    {"fingerprint", "fixture-device"},
+                                    {"signing_public_key", pin},
+                                    {"max_offline_days", 1}};
+    const auto verify = [](const std::string& input) {
+        std::istringstream stream(input);
+        return licenseseat_example::verify_machine_file(stream);
+    };
+    EXPECT_TRUE(verify(request.dump()));
+    for (const char* field : {"license_key", "fingerprint", "product_slug", "signing_public_key",
+                              "certificate"}) {
+        auto wrong = request;
+        wrong[field] = "wrong";
+        EXPECT_FALSE(verify(wrong.dump())) << field;
+        wrong.erase(field);
+        EXPECT_FALSE(verify(wrong.dump())) << field;
+    }
+    for (int days : {-1, 0, 36501}) {
+        auto wrong = request;
+        wrong["max_offline_days"] = days;
+        EXPECT_FALSE(verify(wrong.dump()));
+    }
+    EXPECT_FALSE(verify("{\"max_offline_days\":2," + request.dump().substr(1)));
+    EXPECT_FALSE(verify(request.dump() + std::string(json::MAX_JSON_BYTES, ' ')));
+    EXPECT_FALSE(verify("malformed"));
+}
+
 OfflineToken build_test_offline_token(const std::string& license_key,
                                       const std::string& fingerprint,
-                                      std::string* public_key_b64_out) {
+                                      std::string* public_key_b64_out,
+                                      int license_seconds = 86400 * 30) {
     const std::array<unsigned char, 32> seed = {0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe,
                                                 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
                                                 0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12,
@@ -195,7 +235,7 @@ OfflineToken build_test_offline_token(const std::string& license_key,
                                      {"iat", now},
                                      {"exp", now + 86400},
                                      {"nbf", now},
-                                     {"license_expires_at", now + 86400 * 30},
+                                     {"license_expires_at", now + license_seconds},
                                      {"kid", "test-kid"},
                                      {"entitlements", nlohmann::json::array()},
                                      {"metadata", nlohmann::json::object()}};
@@ -221,7 +261,7 @@ OfflineToken build_test_offline_token(const std::string& license_key,
     offline.token.iat = now;
     offline.token.exp = now + 86400;
     offline.token.nbf = now;
-    offline.token.license_expires_at = now + 86400 * 30;
+    offline.token.license_expires_at = now + license_seconds;
     offline.token.kid = "test-kid";
     offline.signature.algorithm = "Ed25519";
     offline.signature.key_id = "test-kid";
@@ -289,16 +329,37 @@ class CustomerWorkflowReview : public ClientTest {
         config_.storage_path = path_.string();
         config_.network_recheck_interval = 3600;
         machine_ = build_test_machine_file("KEY-123", config_.device_id, &public_key_);
+        server_.Get("/api/v1/health", [&](const httplib::Request&, httplib::Response& res) {
+            res.status = healthy_.load() ? 200 : 404;
+            res.set_content("{}", "application/json");
+        });
         server_.Post("/api/v1/products/test_product/licenses/activate",
-                     [&](const httplib::Request&, httplib::Response& res) {
+                     [&](const httplib::Request& req, httplib::Response& res) {
+            pause_if_requested();
+            ++activation_attempts_;
+            {
+                std::lock_guard<std::mutex> lock(activation_mutex_);
+                if (!activation_error_.empty()) {
+                    res.status = 422;
+                    res.set_content(activation_error_, "application/json");
+                    return;
+                }
+            }
+            auto key = nlohmann::json::parse(req.body).at("license_key");
             nlohmann::json j = {{"object", "activation"}, {"id", id_},
-                {"license_key", "KEY-123"}, {"fingerprint", config_.device_id},
+                {"license_key", key}, {"fingerprint", config_.device_id},
                 {"activated_at", "2026-09-01T12:00:00Z"}};
             res.status = 201;
             res.set_content(j.dump(), "application/json");
         });
         server_.Post("/api/v1/products/test_product/licenses/deactivate",
                      [&](const httplib::Request&, httplib::Response& res) {
+            pause_if_requested();
+            if (deactivate_status_.load() != 0) {
+                res.status = deactivate_status_.load();
+                res.set_content(deactivate_error_, "application/json");
+                return;
+            }
             nlohmann::json j = {{"object", "deactivation"}, {"activation_id", id_},
                 {"deactivated_at", "2026-09-05T12:00:00Z"}};
             res.set_content(j.dump(), "application/json");
@@ -309,8 +370,23 @@ class CustomerWorkflowReview : public ClientTest {
                 {"algorithm", "Ed25519"}, {"status", "active"}, {"public_key", public_key_}};
             res.set_content(j.dump(), "application/json");
         });
+        server_.Post("/api/v1/products/test_product/licenses/heartbeat",
+                     [&](const httplib::Request& req, httplib::Response& res) {
+            pause_if_requested();
+            const auto body = nlohmann::json::parse(req.body);
+            declared_ = body.value("software_version", "") == "3.2.1";
+            telemetered_ = body.contains("telemetry");
+            nlohmann::json error = {{"error", {{"code", "device_not_activated"},
+                                               {"message", "The seat has been released"}}}};
+            res.status = 422;
+            res.set_content(error.dump(), "application/json");
+        });
         server_.Post("/api/v1/products/test_product/licenses/validate",
-                     [&](const httplib::Request&, httplib::Response& res) {
+                     [&](const httplib::Request& req, httplib::Response& res) {
+            pause_if_requested();
+            const auto body = nlohmann::json::parse(req.body);
+            declared_ = body.value("software_version", "") == "3.2.1";
+            telemetered_ = body.contains("telemetry");
             if (stall_validate_.load()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1500));
                 return;
@@ -335,6 +411,8 @@ class CustomerWorkflowReview : public ClientTest {
                 {"license", {{"object", "license"}, {"key", "KEY-123"},
                     {"status", "active"}, {"mode", "hardware_locked"}, {"plan_key", "pro"},
                     {"seat_limit", 1}, {"active_seats", 1},
+                    {"active_entitlements", nlohmann::json::array({
+                        {{"key", "export"}}, {{"key", "expired"}, {"expires_at", 1}}})},
                     {"product", {{"slug", "test_product"}, {"name", "Test Product"}}}}},
                 {"activation", {{"object", "activation"}, {"id", id_},
                     {"license_key", "KEY-123"}, {"fingerprint", config_.device_id},
@@ -342,8 +420,12 @@ class CustomerWorkflowReview : public ClientTest {
             res.set_content(j.dump(), "application/json");
         });
         server_.Post("/api/v1/products/test_product/licenses/machine-file",
-                     [&](const httplib::Request&, httplib::Response& res) {
+                     [&](const httplib::Request& req, httplib::Response& res) {
+            pause_if_requested();
             ++checkouts_;
+            const auto body = nlohmann::json::parse(req.body);
+            grace_days_ = body.value("grace_period", -1);
+            ttl_days_ = body.value("ttl", -1);
             const auto now = std::chrono::system_clock::now();
             nlohmann::json j = {{"data", {{"type", "machine-files"},
                 {"attributes", {{"certificate", machine_.certificate},
@@ -374,13 +456,527 @@ class CustomerWorkflowReview : public ClientTest {
     MachineFile machine_;
     std::string public_key_;
     nlohmann::json id_ = "9d063849-d144-49a5-bf91-2af06e700421";
+    std::atomic<int> activation_attempts_{0};
+    std::mutex activation_mutex_;
+    std::string activation_error_;
+    void set_activation_error(std::string body) {
+        std::lock_guard<std::mutex> lock(activation_mutex_);
+        activation_error_ = std::move(body);
+    }
+
+    std::atomic<int> deactivate_status_{0};
+    std::string deactivate_error_;
     std::atomic<int> checkouts_{0};
+    std::atomic<int> grace_days_{-1};
+    std::atomic<int> ttl_days_{-1};
+    std::atomic<bool> declared_{false};
+    std::atomic<bool> telemetered_{false};
+    std::atomic<bool> healthy_{false};
     // 0 = validate succeeds; 200 = `200 valid:false` with deny_code_; other = HTTP error.
     std::atomic<int> deny_status_{0};
     std::string deny_code_ = "not_entitled";
     // Stall validate past the client timeout to produce a transport failure.
     std::atomic<bool> stall_validate_{false};
+
+    std::atomic<bool> pause_next_{false};
+    std::promise<void> received_, release_;
+    void pause_if_requested() {
+        if (pause_next_.exchange(false)) {
+            received_.set_value();
+            release_.get_future().wait_for(std::chrono::seconds(15));
+        }
+    }
+
+    template <class Request> void reset_during(Client& client, Request request) {
+        pause_next_ = true;
+        auto response = std::async(std::launch::async, request);
+        const auto started = received_.get_future().wait_for(std::chrono::seconds(10));
+        client.reset();
+        release_.set_value();
+        ASSERT_EQ(started, std::future_status::ready);
+        EXPECT_TRUE(response.get().is_error());
+        EXPECT_FALSE(client.get_status().valid);
+        EXPECT_FALSE(client.current_license().has_value());
+        FileStorage storage(path_.string());
+        EXPECT_FALSE(storage.get_license().has_value());
+        EXPECT_FALSE(storage.get_machine_file().has_value());
+    }
 };
+
+#ifdef LICENSESEAT_TEST_C_API
+TEST_F(CustomerWorkflowReview, CBindingRequiresCurrentValidationForEntitlements) {
+    // Only this test fixture supplies a loopback URL. The public init function
+    // always uses the normal TLS endpoint, with no URL or verification override.
+    config_.storage_path.clear();
+    config_.offline_fallback_mode = OfflineFallbackMode::Disabled;
+    config_.telemetry_enabled = false;
+    licenseseat_client client(config_);
+    licenseseat_client other(config_);
+    const auto feature = [&] { return licenseseat_check_entitlement(&client, "export", 6); };
+
+    EXPECT_EQ(licenseseat_activate(&client, "KEY-123", 7), LICENSESEAT_OK);
+    EXPECT_EQ(feature(), LICENSESEAT_DENIED);
+    ASSERT_EQ(licenseseat_validate(&client, "KEY-123", 7), LICENSESEAT_OK);
+    EXPECT_EQ(feature(), LICENSESEAT_OK);
+    EXPECT_EQ(licenseseat_check_entitlement(&other, "export", 6), LICENSESEAT_DENIED);
+    EXPECT_EQ(licenseseat_check_entitlement(&client, "missing", 7), LICENSESEAT_DENIED);
+    EXPECT_EQ(licenseseat_check_entitlement(&client, "expired", 7), LICENSESEAT_DENIED);
+
+    EXPECT_EQ(licenseseat_validate(&client, "ANOTHER", 7), LICENSESEAT_INVALID_RESPONSE);
+    EXPECT_EQ(feature(), LICENSESEAT_DENIED);
+    ASSERT_EQ(licenseseat_validate(&client, "KEY-123", 7), LICENSESEAT_OK);
+    EXPECT_EQ(licenseseat_validate(&client, nullptr, 7), LICENSESEAT_INVALID_INPUT);
+    EXPECT_EQ(feature(), LICENSESEAT_DENIED);
+
+    ASSERT_EQ(licenseseat_validate(&client, "KEY-123", 7), LICENSESEAT_OK);
+    deny_status_ = 200;
+    EXPECT_EQ(licenseseat_validate(&client, "KEY-123", 7), LICENSESEAT_DENIED);
+    EXPECT_EQ(feature(), LICENSESEAT_DENIED);
+    deny_status_ = 0;
+    ASSERT_EQ(licenseseat_validate(&client, "KEY-123", 7), LICENSESEAT_OK);
+    EXPECT_EQ(licenseseat_deactivate(&client, "KEY-123", 7), LICENSESEAT_OK);
+    EXPECT_EQ(feature(), LICENSESEAT_DENIED);
+
+    set_activation_error(R"({"error":{"code":"seat_limit_exceeded","message":"Full"}})");
+    EXPECT_EQ(licenseseat_activate(&client, "KEY-123", 7), LICENSESEAT_SEAT_LIMIT);
+    set_activation_error(R"({"error":{"code":"device_already_activated","message":"Used"}})");
+    EXPECT_EQ(licenseseat_activate(&client, "KEY-123", 7), LICENSESEAT_ALREADY_ACTIVATED);
+    EXPECT_EQ(feature(), LICENSESEAT_DENIED);
+}
+
+TEST(CBinding, MachineFileRequiresPinnedIdentityAndAgeLimit) {
+    std::string pin;
+    const auto file = build_test_machine_file("TEST-KEY", "fixture-device", &pin);
+    const auto verify = [](const std::string& cert, const std::string& product,
+                           const std::string& device, const std::string& key,
+                           const std::string& public_key, int32_t days) {
+        return licenseseat_verify_machine_file(
+            cert.data(), static_cast<int32_t>(cert.size()),
+            product.data(), static_cast<int32_t>(product.size()),
+            device.data(), static_cast<int32_t>(device.size()),
+            key.data(), static_cast<int32_t>(key.size()),
+            public_key.data(), static_cast<int32_t>(public_key.size()), days);
+    };
+    const auto& cert = file.certificate;
+    EXPECT_EQ(verify(cert, "test_product", "fixture-device", "TEST-KEY", pin, 1), LICENSESEAT_OK);
+    EXPECT_EQ(verify(cert, "other", "fixture-device", "TEST-KEY", pin, 1), LICENSESEAT_DENIED);
+    EXPECT_EQ(verify(cert, "test_product", "other", "TEST-KEY", pin, 1), LICENSESEAT_DENIED);
+    EXPECT_EQ(verify(cert, "test_product", "fixture-device", "other", pin, 1), LICENSESEAT_DENIED);
+    EXPECT_EQ(verify(cert, "test_product", "fixture-device", "TEST-KEY", "wrong", 1),
+              LICENSESEAT_DENIED);
+    for (int32_t days : {-1, 0, 36501}) {
+        EXPECT_EQ(verify(cert, "test_product", "fixture-device", "TEST-KEY", pin, days),
+                  LICENSESEAT_INVALID_INPUT);
+    }
+    const auto old = build_test_machine_file("TEST-KEY", "fixture-device", &pin, kTestSigningSeed,
+                                             std::time(nullptr) - 86500);
+    EXPECT_EQ(verify(old.certificate, "test_product", "fixture-device", "TEST-KEY", pin, 2),
+              LICENSESEAT_OK);
+    EXPECT_EQ(verify(old.certificate, "test_product", "fixture-device", "TEST-KEY", pin, 1),
+              LICENSESEAT_DENIED);
+}
+#endif
+
+TEST_F(CustomerWorkflowReview, ActivationDetailsKeepDistinctCodesAndLegacyResults) {
+    config_.offline_fallback_mode = OfflineFallbackMode::Disabled;
+    config_.max_retries = 2;
+    std::vector<Metadata> notices;
+    Client client(config_);
+    auto subscription = client.on(events::ACTIVATION_ERROR, [&](const EventData& event) {
+        notices.push_back(std::any_cast<const Metadata&>(event));
+    });
+
+    for (const auto& [code, expected] : std::map<std::string, ErrorCode>{
+             {"organization_limit_reached", ErrorCode::ValidationFailed},
+             {"seat_limit_exceeded", ErrorCode::SeatLimitExceeded},
+             {"validation_failed", ErrorCode::ValidationFailed},
+             {"future.capacity-v2", ErrorCode::ValidationFailed}}) {
+        SCOPED_TRACE(code);
+        const nlohmann::json error{{"error", {{"code", code}, {"message", "Declined"}}}};
+        set_activation_error(error.dump());
+        notices.clear();
+        const auto details = client.activate_with_details("KEY-123");
+        EXPECT_EQ(details.api_error_code, code);
+        EXPECT_EQ(details.result.error_code(), expected);
+        EXPECT_EQ(details.result.error_message(), "Declined");
+        EXPECT_EQ(client.activate("KEY-123").error_code(), expected);
+
+        auto legacy = std::make_shared<std::promise<Result<Activation>>>();
+        auto completed = legacy->get_future();
+        client.activate_async("KEY-123", [legacy](Result<Activation> result) {
+            legacy->set_value(std::move(result));
+        });
+        ASSERT_EQ(completed.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        EXPECT_EQ(completed.get().error_code(), expected);
+        ASSERT_EQ(notices.size(), 3u);
+        for (const auto& fields : notices)
+            EXPECT_EQ(fields, (Metadata{{"error", "Declined"}, {"code", code}}));
+    }
+    EXPECT_EQ(activation_attempts_.load(), 12);
+    EXPECT_FALSE(client.get_status().valid);
+    EXPECT_FALSE(client.current_license());
+}
+
+TEST_F(CustomerWorkflowReview, ActivationDetailsExcludeMalformedAndAbsentCodes) {
+    config_.offline_fallback_mode = OfflineFallbackMode::Disabled;
+    std::vector<Metadata> notices;
+    Client client(config_);
+    auto subscription = client.on(events::ACTIVATION_ERROR, [&](const EventData& event) {
+        notices.push_back(std::any_cast<const Metadata&>(event));
+    });
+    for (const auto& payload : std::vector<std::string>{
+             R"({"error":{"message":"Declined"}})",
+             R"({"error":{"code":null}})",
+             R"({"error":{"code":7}})",
+             R"({"error":{"code":""}})",
+             R"({"error":{"code":" leading-space"}})",
+             R"({"error":{"code":"not a code"}})",
+             R"({"error":{"code":"org\ncode"}})",
+             R"({"error":{"code":"/invalid"}})",
+             R"({"error":{"code":"a","code":"b"}})",
+             R"({"error":{"code":"a"},"errors":[{"code":"b"}]})",
+             R"({"errors":[{"code":"organization_limit_reached"}]})",
+             R"({"code":"organization_limit_reached"})",
+             R"({"error":{"code":")" + std::string(101, 'a') + R"("}})",
+             "invalid json"}) {
+        SCOPED_TRACE(payload);
+        notices.clear();
+        set_activation_error(payload);
+        const auto details = client.activate_with_details("KEY-123");
+        EXPECT_FALSE(details.api_error_code);
+        EXPECT_EQ(details.result.error_code(), ErrorCode::ValidationFailed);
+        ASSERT_EQ(notices.size(), 1u);
+        EXPECT_EQ(notices.front(), (Metadata{{"error", details.result.error_message()}}));
+    }
+
+    set_activation_error("");
+    const auto invalid = client.activate_with_details("");
+    EXPECT_TRUE(invalid.result.is_error());
+    EXPECT_FALSE(invalid.api_error_code);
+    const auto accepted = client.activate_with_details("KEY-123");
+    ASSERT_TRUE(accepted.result.is_ok());
+    EXPECT_FALSE(accepted.api_error_code);
+    EXPECT_EQ(accepted.result.value().id(), id_.get<std::string>());
+}
+
+TEST_F(CustomerWorkflowReview, OverlappingActivationDetailsStayWithTheirOwnRequests) {
+    config_.offline_fallback_mode = OfflineFallbackMode::Disabled;
+    std::promise<void> entered, resume;
+    auto waiter = resume.get_future().share();
+    std::atomic<bool> first{true};
+    Client client(config_);
+    // Hold the first completion inside its event, after the HTTP lock has been released.
+    auto subscription = client.on(events::ACTIVATION_ERROR, [&](const EventData&) {
+        if (first.exchange(false)) {
+            entered.set_value();
+            waiter.wait_for(std::chrono::seconds(10));
+        }
+    });
+    const auto start = [&] {
+        auto reply = std::make_shared<std::promise<ActivationDetails>>();
+        auto result = reply->get_future();
+        client.activate_with_details_async("KEY-123", [reply](ActivationDetails details) {
+            reply->set_value(std::move(details));
+        });
+        return result;
+    };
+    const auto timeout = std::chrono::seconds(5);
+    set_activation_error(R"({"error":{"code":"organization_limit_reached","message":"Same"}})");
+    auto organization = start();
+    ASSERT_EQ(entered.get_future().wait_for(timeout), std::future_status::ready);
+    set_activation_error(R"({"error":{"code":"seat_limit_exceeded","message":"Same"}})");
+    auto seat = start();
+    const auto completed = seat.wait_for(timeout);
+    resume.set_value();
+    ASSERT_EQ(completed, std::future_status::ready);
+    ASSERT_EQ(organization.wait_for(timeout), std::future_status::ready);
+    const auto first_reply = organization.get();
+    const auto second_reply = seat.get();
+    EXPECT_EQ(first_reply.api_error_code, "organization_limit_reached");
+    EXPECT_EQ(first_reply.result.error_code(), ErrorCode::ValidationFailed);
+    EXPECT_EQ(second_reply.api_error_code, "seat_limit_exceeded");
+    EXPECT_EQ(second_reply.result.error_code(), ErrorCode::SeatLimitExceeded);
+    EXPECT_EQ(activation_attempts_.load(), 2);
+}
+
+TEST_F(CustomerWorkflowReview, SuccessfulDeactivationCannotAlsoReportAnError) {
+    config_.offline_fallback_mode = OfflineFallbackMode::Disabled;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    ASSERT_TRUE(client.validate("KEY-123").value().valid);
+    FileStorage cache(path_.string());
+    deactivate_status_ = 200;
+    nlohmann::json receipt = {{"object", "deactivation"}, {"activation_id", id_},
+        {"deactivated_at", "2026-09-05T12:00:00Z"}, {"metadata", {{"source", "desktop"}}}};
+    for (const auto* field : {"error", "errors"}) {
+        auto mixed = receipt;
+        auto error = nlohmann::json{{"code", "license_not_found"}};
+        mixed[field] = field == std::string("error") ? error : nlohmann::json::array({error});
+        deactivate_error_ = mixed.dump();
+        ASSERT_TRUE(client.deactivate("KEY-123", config_.device_id).is_error());
+        EXPECT_TRUE(cache.get_license());
+        EXPECT_TRUE(client.get_status().valid);
+    }
+    deactivate_error_ = receipt.dump();
+    ASSERT_TRUE(client.deactivate("KEY-123", config_.device_id).is_ok());
+    EXPECT_FALSE(cache.get_license());
+}
+
+TEST_F(CustomerWorkflowReview, ExplicitAbsentActivationClearsOnlyTheMatchingLocalSeat) {
+    config_.offline_fallback_mode = OfflineFallbackMode::Disabled;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    ASSERT_TRUE(client.validate("KEY-123").value().valid);
+    FileStorage cache(path_.string());
+    ASSERT_TRUE(cache.get_license());
+
+    deactivate_status_ = 404;
+    for (const auto* body : {
+             R"({"error":{"code":"license_not_found","message":"Activation not found."}})",
+             R"({"code":"license_not_found","error":{"code":"activation_not_found"}})",
+             R"({"message":"Route missing","error":{"code":"activation_not_found"}})",
+             R"({"code":"license_not_found","error":{"code":"not_found","message":"Activation not found."}})",
+             R"({"error":{"code":"activation_not_found"},"errors":[]})",
+             R"({"error":{"code":"activation_not_found","code":"not_found"}})",
+             R"({"error":{"code":"ACTIVATION_NOT_FOUND"}})"}) {
+        deactivate_error_ = body;
+        EXPECT_TRUE(client.deactivate("KEY-123", config_.device_id).is_error());
+        EXPECT_TRUE(cache.get_license());
+        EXPECT_TRUE(client.get_status().valid);
+    }
+
+    // Only the explicit code is stable across translations.
+    deactivate_error_ = R"({"error":{"code":"activation_not_found","message":"Installation already removed."}})";
+    deactivate_status_ = 422;
+    EXPECT_TRUE(client.deactivate("KEY-123", config_.device_id).is_error());
+    ASSERT_TRUE(cache.get_license());
+    deactivate_status_ = 404;
+    EXPECT_TRUE(client.deactivate("OTHER-KEY", config_.device_id).is_ok());
+    EXPECT_TRUE(client.deactivate("KEY-123", "another-device").is_ok());
+    ASSERT_TRUE(cache.get_license());
+    EXPECT_TRUE(client.get_status().valid);
+
+    auto removed = client.deactivate("KEY-123", config_.device_id);
+    ASSERT_TRUE(removed.is_ok()) << removed.error_message();
+    EXPECT_TRUE(removed.value().already_deactivated);
+    EXPECT_TRUE(removed.value().activation_id.empty());
+    EXPECT_EQ(removed.value().deactivated_at, Timestamp{});
+    EXPECT_FALSE(cache.get_license());
+    EXPECT_FALSE(client.get_status().valid);
+}
+
+TEST_F(CustomerWorkflowReview, OnlyTheExactMissingActivationResponseCompletesDeactivation) {
+    config_.offline_fallback_mode = OfflineFallbackMode::Disabled;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    ASSERT_TRUE(client.validate("KEY-123").value().valid);
+    FileStorage cache(path_.string());
+    ASSERT_TRUE(cache.get_license());
+    deactivate_status_ = 404;
+    for (const auto* body : {
+             R"({"error":{"code":"not_found","message":"Product not found."}})",
+             R"({"error":{"code":"tenant_not_found","message":"Activation not found."}})",
+             R"({"error":{"code":"not_found","message":"Activation not found"}})",
+             R"({"errors":[{"code":"not_found","detail":"Activation not found."}]})",
+             R"({"error":{"code":"not_found","code":"not_found","message":"Activation not found."}})",
+             R"({"message":"Activation not found."})", "{}", "<html>missing route</html>"}) {
+        deactivate_error_ = body;
+        EXPECT_TRUE(client.deactivate("KEY-123", config_.device_id).is_error());
+        EXPECT_TRUE(cache.get_license());
+        EXPECT_TRUE(client.get_status().valid);
+    }
+
+    deactivate_error_ = R"({"error":{"code":"not_found","message":"Activation not found."}})";
+    deactivate_status_ = 422;
+    EXPECT_TRUE(client.deactivate("KEY-123", config_.device_id).is_error());
+    ASSERT_TRUE(cache.get_license());
+    deactivate_status_ = 404;
+    EXPECT_TRUE(client.deactivate("OTHER-KEY", config_.device_id).is_ok());
+    EXPECT_TRUE(client.deactivate("KEY-123", "another-device").is_ok());
+    ASSERT_TRUE(cache.get_license());
+    EXPECT_TRUE(client.get_status().valid);
+    auto deactivated = client.deactivate("KEY-123", config_.device_id);
+    ASSERT_TRUE(deactivated.is_ok()) << deactivated.error_message();
+    EXPECT_TRUE(deactivated.value().already_deactivated);
+    EXPECT_TRUE(deactivated.value().activation_id.empty());
+    EXPECT_EQ(deactivated.value().deactivated_at, Timestamp{});
+    EXPECT_FALSE(cache.get_license());
+    EXPECT_FALSE(client.get_status().valid);
+}
+
+TEST_F(CustomerWorkflowReview, VersionCoverageIsIndependentOfTelemetry) {
+    config_.telemetry_enabled = false;
+    config_.app_version = "3.2.1";
+    ASSERT_TRUE(Client(config_).validate("KEY-123").is_ok());
+    EXPECT_FALSE(declared_.load());
+    EXPECT_FALSE(telemetered_.load());
+
+    config_.software_version = "3.2.1";
+    ASSERT_TRUE(Client(config_).validate("KEY-123").is_ok());
+    EXPECT_TRUE(declared_.load());
+    EXPECT_FALSE(telemetered_.load());
+
+    config_.software_version = std::string(65, '1');
+    const auto invalid = Client(config_).validate("KEY-123");
+    EXPECT_EQ(invalid.error_code(), ErrorCode::InvalidParameter);
+}
+
+TEST_F(CustomerWorkflowReview, HeartbeatDeclaresOnlyExplicitVersionWithoutTelemetry) {
+    config_.telemetry_enabled = false;
+    config_.app_version = "3.2.1";
+    ASSERT_TRUE(Client(config_).heartbeat("KEY-123", config_.device_id).is_error());
+    EXPECT_FALSE(declared_.load());
+    EXPECT_FALSE(telemetered_.load());
+
+    config_.software_version = "3.2.1";
+    ASSERT_TRUE(Client(config_).heartbeat("KEY-123", config_.device_id).is_error());
+    EXPECT_TRUE(declared_.load());
+    EXPECT_FALSE(telemetered_.load());
+}
+
+TEST_F(CustomerWorkflowReview, LegacyOfflineDeadlineIncludesTheEarlierLicenseExpiry) {
+    config_.api_url = "http://127.0.0.1:1";
+    config_.network_recheck_interval = 0;
+    config_.enable_legacy_offline_tokens = true;
+    auto offline =
+        build_test_offline_token("KEY-123", config_.device_id, &config_.signing_public_key, 3600);
+    FileStorage storage(path_.string());
+    ASSERT_TRUE(storage.set_license(build_cached_license("KEY-123", config_.device_id)));
+    ASSERT_TRUE(storage.set_offline_token(offline));
+
+    Client client(config_);
+    ASSERT_TRUE(client.restore_license().success);
+    const auto status = client.get_status();
+    ASSERT_TRUE(status.valid && status.offline);
+    EXPECT_EQ(status.offline_valid_until, offline.token.license_expires_at);
+}
+
+TEST_F(CustomerWorkflowReview, MachineFileGraceInDaysIsOptionalAndPreservesZero) {
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    ASSERT_TRUE(client.checkout_machine_file("KEY-123", "", 7, 0).is_ok());
+    EXPECT_EQ(grace_days_.load(), 0);
+    EXPECT_EQ(ttl_days_.load(), 7);
+
+    ASSERT_TRUE(client.checkout_machine_file("KEY-123", "", 0, 14).is_ok());
+    EXPECT_EQ(grace_days_.load(), 14);
+    EXPECT_EQ(ttl_days_.load(), -1);
+
+    ASSERT_TRUE(client.checkout_machine_file("KEY-123", "", 30).is_ok());
+    EXPECT_EQ(grace_days_.load(), -1);
+    EXPECT_EQ(ttl_days_.load(), 30);
+
+    ASSERT_TRUE(client.checkout_machine_file("KEY-123", "", 7, 30).is_ok());
+    EXPECT_EQ(grace_days_.load(), 30);
+    for (const int days : {-1, 31}) {
+        auto result = client.checkout_machine_file("KEY-123", "", 7, days);
+        EXPECT_TRUE(result.is_error());
+        EXPECT_EQ(result.error_code(), ErrorCode::InvalidParameter);
+    }
+    EXPECT_EQ(checkouts_.load(), 4);
+}
+
+TEST_F(CustomerWorkflowReview, ResetDuringActivationCannotRestoreASeatLocally) {
+    config_.timeout_seconds = 20;
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    reset_during(client, [&] { return client.activate("KEY-123"); });
+    EXPECT_EQ(checkouts_.load(), 0);
+}
+
+TEST_F(CustomerWorkflowReview, ResetDuringValidationCannotRestoreAccess) {
+    config_.timeout_seconds = 20;
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    reset_during(client, [&] { return client.validate("KEY-123"); });
+}
+
+TEST_F(CustomerWorkflowReview, ResetDuringMachineFileRequestCannotRestoreOfflineData) {
+    config_.timeout_seconds = 20;
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    reset_during(client, [&] { return client.checkout_machine_file("KEY-123", config_.device_id, 7); });
+}
+
+TEST_F(CustomerWorkflowReview, ResetDuringHeartbeatCannotRecreateADeniedSession) {
+    config_.timeout_seconds = 20;
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    reset_during(client, [&] { return client.heartbeat("KEY-123", config_.device_id); });
+}
+
+TEST_F(CustomerWorkflowReview, ResetDuringDeactivationSupersedesTheLocalResult) {
+    config_.timeout_seconds = 20;
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    reset_during(client, [&] { return client.deactivate("KEY-123", config_.device_id); });
+}
+
+TEST_F(CustomerWorkflowReview, ResetDuringActivationEventSkipsTheFollowupCheckout) {
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    client.on(events::ACTIVATION_SUCCESS, [&](const std::any&) { client.reset(); });
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    EXPECT_EQ(checkouts_.load(), 0);
+    FileStorage storage(path_.string());
+    EXPECT_FALSE(storage.get_license().has_value());
+    EXPECT_FALSE(storage.get_machine_file().has_value());
+}
+
+TEST_F(CustomerWorkflowReview, ResetDuringOfflineRestoreCannotRegrantAccess) {
+    config_.signing_public_key = public_key_;
+    {
+        Client client(config_);
+        ASSERT_TRUE(client.activate("KEY-123").is_ok());
+        ASSERT_TRUE(client.validate("KEY-123").value().valid);
+    }
+    Client client(config_);
+    std::atomic<bool> reset{false};
+    client.on(events::MACHINE_FILE_VERIFIED, [&](const std::any&) {
+        reset = true;
+        client.reset();
+    });
+    EXPECT_FALSE(client.restore_license().success);
+    EXPECT_TRUE(reset.load());
+    EXPECT_FALSE(client.get_status().valid);
+    EXPECT_FALSE(client.current_license().has_value());
+    EXPECT_FALSE(client.is_auto_validating());
+    FileStorage storage(path_.string());
+    EXPECT_FALSE(storage.get_license().has_value());
+    EXPECT_FALSE(storage.get_machine_file().has_value());
+}
+
+TEST_F(CustomerWorkflowReview, LocalSeatReleaseStopsTheRestoredSessionTimers) {
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    healthy_ = true;
+    ASSERT_TRUE(client.restore_license().success);
+    ASSERT_TRUE(client.is_auto_validating());
+    ASSERT_TRUE(client.is_heartbeat_running());
+    ASSERT_TRUE(client.deactivate("KEY-123", config_.device_id).is_ok());
+    EXPECT_FALSE(client.is_auto_validating());
+    EXPECT_FALSE(client.is_heartbeat_running());
+}
+
+TEST_F(CustomerWorkflowReview, HealthyServerWithDroppedValidationRestoresAsOffline) {
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    ASSERT_TRUE(client.validate("KEY-123").value().valid);
+    healthy_ = true;
+    stall_validate_ = true;
+    auto restored = client.restore_license();
+    ASSERT_TRUE(restored.success) << restored.message;
+    EXPECT_EQ(restored.status, ClientStatus::OfflineValid);
+    EXPECT_EQ(client.get_client_status(), ClientStatus::OfflineValid);
+    EXPECT_FALSE(client.is_auto_validating());
+    EXPECT_FALSE(client.is_heartbeat_running());
+}
 
 TEST_F(CustomerWorkflowReview, UuidActivateVerifyAndDeactivateClearArtifacts) {
     config_.signing_public_key = public_key_;
@@ -642,6 +1238,12 @@ INSTANTIATE_TEST_SUITE_P(
     CrossSdkContract, AuthoritativeDenialTest,
     ::testing::Values(DenialCase{200, "not_entitled"}, DenialCase{200, "version_not_entitled"},
                       DenialCase{200, "product_mismatch"},
+                      DenialCase{200, "device_not_activated"},
+                      DenialCase{200, "seat_limit_exceeded"},
+                      DenialCase{200, "not_started"}, DenialCase{422, "not_started"},
+                      DenialCase{422, "device_not_activated"},
+                      DenialCase{404, "activation_not_found"},
+                      DenialCase{404, "license_not_found"},
                       DenialCase{200, "FLOATING_NOT_IMPLEMENTED"},
                       DenialCase{200, "named_user_not_implemented"},
                       DenialCase{403, "not_entitled"}, DenialCase{403, "version_not_entitled"},
@@ -654,6 +1256,95 @@ INSTANTIATE_TEST_SUITE_P(
             if (!std::isalnum(static_cast<unsigned char>(ch))) ch = '_';
         return name;
     });
+
+TEST_F(CustomerWorkflowReview, CachedGrantIsBoundToRequestedLicenseAndDevice) {
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    ASSERT_TRUE(client.validate("KEY-123").value().valid);
+    server_.stop();
+    if (thread_.joinable()) thread_.join();
+
+    const auto wrong_key = client.validate("OTHER-KEY");
+    EXPECT_TRUE(wrong_key.is_error() || !wrong_key.value().valid);
+    const auto wrong_device = client.validate("KEY-123", "different-device");
+    EXPECT_TRUE(wrong_device.is_error() || !wrong_device.value().valid);
+    EXPECT_EQ(client.get_client_status(), ClientStatus::Active);
+    const auto here = client.validate("KEY-123");
+    ASSERT_TRUE(here.is_ok() && here.value().valid);
+    EXPECT_TRUE(here.value().offline);
+    EXPECT_EQ(client.get_client_status(), ClientStatus::OfflineValid);
+}
+
+TEST_F(CustomerWorkflowReview, ActivationOfAnotherKeyRequiresItsOwnValidation) {
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    ASSERT_TRUE(client.validate("KEY-123").value().valid);
+    ASSERT_TRUE(client.deactivate("KEY-123", "different-device").is_ok());
+    EXPECT_TRUE(client.get_status().valid);
+    ASSERT_TRUE(client.activate("KEY-456").is_ok());
+    EXPECT_FALSE(client.get_status().valid);
+    EXPECT_FALSE(client.current_license().has_value());
+    server_.stop();
+    if (thread_.joinable()) thread_.join();
+    const auto outage = client.validate("KEY-456");
+    EXPECT_TRUE(outage.is_error() || !outage.value().valid);
+}
+
+TEST_F(CustomerWorkflowReview, ServerErrorCannotPurgeLocalLicense) {
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    deny_code_ = "revoked";
+    deny_status_ = 503;
+    EXPECT_TRUE(client.validate("KEY-123").is_error());
+    EXPECT_TRUE(FileStorage(path_.string()).get_license().has_value());
+    deny_status_ = 422;
+    EXPECT_TRUE(client.validate("KEY-123").is_error());
+    EXPECT_FALSE(FileStorage(path_.string()).get_license().has_value());
+}
+
+TEST_F(CustomerWorkflowReview, HeartbeatSeatReleaseSurvivesOutageAndRelaunch) {
+    config_.signing_public_key = public_key_;
+    {
+        Client client(config_);
+        ASSERT_TRUE(client.activate("KEY-123").is_ok());
+        ASSERT_TRUE(client.validate("KEY-123").value().valid);
+        ASSERT_TRUE(client.heartbeat("KEY-123", "different-device").is_error());
+        ASSERT_TRUE(client.heartbeat("OTHER-KEY").is_error());
+        EXPECT_TRUE(client.get_status().valid);
+        ASSERT_TRUE(client.heartbeat("KEY-123").is_error());
+        EXPECT_FALSE(client.get_status().valid);
+        server_.stop();
+        if (thread_.joinable()) thread_.join();
+        const auto outage = client.validate("KEY-123");
+        EXPECT_TRUE(outage.is_error() || !outage.value().valid);
+    }
+    Client relaunched(config_);
+    EXPECT_FALSE(relaunched.restore_license().success);
+}
+
+TEST_F(CustomerWorkflowReview, OfflineStatusExpiresAtLocalCapWhileRunning) {
+    server_.stop();
+    if (thread_.joinable()) thread_.join();
+    const auto expiry = std::time(nullptr) + 3;
+    auto machine = build_test_machine_file("KEY-123", config_.device_id, &public_key_,
+                                          kTestSigningSeed, expiry - 86400);
+    FileStorage storage(path_.string());
+    ASSERT_TRUE(storage.set_license(build_cached_license("KEY-123", config_.device_id)));
+    ASSERT_TRUE(storage.set_machine_file(machine));
+    config_.signing_public_key = public_key_;
+    config_.max_offline_days = 1;
+    Client client(config_);
+    const auto offline = client.validate("KEY-123");
+    ASSERT_TRUE(offline.is_ok() && offline.value().valid && offline.value().offline);
+    EXPECT_TRUE(client.current_license().has_value());
+    std::this_thread::sleep_until(std::chrono::system_clock::from_time_t(expiry));
+    EXPECT_FALSE(client.get_status().valid);
+    EXPECT_FALSE(client.current_license().has_value());
+    EXPECT_EQ(client.get_client_status(), ClientStatus::OfflineInvalid);
+}
 
 TEST_F(CustomerWorkflowReview, OnlineSuccessClearsARecordedDenial) {
     config_.signing_public_key = public_key_;
@@ -833,6 +1524,346 @@ TEST_F(CustomerWorkflowReview, DenialDuringOfflineFallbackWins) {
     EXPECT_TRUE(result.is_error() || !result.value().valid) << "fallback overrode the denial";
     EXPECT_NE(client.get_client_status(), ClientStatus::OfflineValid);
 }
+
+TEST_F(CustomerWorkflowReview, ResetDuringNetworkOfflineSuppressesStaleValidation) {
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    ASSERT_TRUE(client.validate("KEY-123").value().valid);
+    std::atomic<bool> reset{false}, granted{false};
+    client.on(events::NETWORK_OFFLINE, [&](const std::any&) {
+        reset = true;
+        client.reset();
+    });
+    client.on(events::VALIDATION_OFFLINE_SUCCESS, [&](const std::any&) { granted = true; });
+    stall_validate_ = true;
+    const auto result = client.validate("KEY-123");
+    ASSERT_TRUE(reset.load());
+    EXPECT_TRUE(result.is_error());
+    EXPECT_FALSE(granted.load());
+    EXPECT_FALSE(client.get_status().valid);
+}
+
+TEST_F(CustomerWorkflowReview, ResetDuringOfflineSuccessWithholdsTheOldGrant) {
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    ASSERT_TRUE(client.validate("KEY-123").value().valid);
+    std::atomic<bool> reset{false};
+    client.on(events::VALIDATION_OFFLINE_SUCCESS, [&](const std::any&) {
+        reset = true;
+        client.reset();
+    });
+    stall_validate_ = true;
+    const auto result = client.validate("KEY-123");
+    ASSERT_TRUE(reset.load());
+    EXPECT_TRUE(result.is_error());
+    EXPECT_FALSE(client.get_status().valid);
+}
+
+TEST_F(CustomerWorkflowReview, ResetDuringMachineFileFetchingSkipsRequest) {
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    client.on(events::MACHINE_FILE_FETCHING, [&](const std::any&) { client.reset(); });
+    EXPECT_TRUE(client.checkout_machine_file("KEY-123", config_.device_id, 7, 0).is_error());
+    EXPECT_EQ(checkouts_.load(), 0);
+}
+
+TEST_F(CustomerWorkflowReview, ResetDuringMachineFileFetchedSuppressesReady) {
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    std::atomic<bool> reset{false}, ready{false};
+    client.on(events::MACHINE_FILE_FETCHED, [&](const std::any&) {
+        reset = true;
+        client.reset();
+    });
+    client.on(events::MACHINE_FILE_READY, [&](const std::any&) { ready = true; });
+    const auto checkout = client.checkout_machine_file("KEY-123", config_.device_id, 7, 0);
+    ASSERT_TRUE(reset.load());
+    EXPECT_TRUE(checkout.is_error());
+    EXPECT_FALSE(ready.load());
+    EXPECT_FALSE(FileStorage(path_.string()).get_machine_file());
+}
+
+TEST_F(CustomerWorkflowReview, ResetDuringGraceCheckoutInvalidatesTheResponse) {
+    config_.timeout_seconds = 20;
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    reset_during(client, [&] {
+        return client.checkout_machine_file("KEY-123", config_.device_id, 7, 0);
+    });
+    EXPECT_EQ(grace_days_.load(), 0);
+}
+
+TEST_F(CustomerWorkflowReview, SharedRefreshPreservesANewerVerifiedGrant) {
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    FileStorage peer(path_.string());
+    std::string pin;
+    auto newer = build_test_machine_file("KEY-123", config_.device_id, &pin,
+                                         kTestSigningSeed, std::time(nullptr) + 1);
+    // Outer timestamps are not signed. Only the issuer's verified claim counts.
+    newer.issued_at = std::chrono::system_clock::now() - std::chrono::hours(24);
+    ASSERT_TRUE(peer.set_machine_file(newer));
+    std::atomic<bool> ready{false};
+    client.on(events::MACHINE_FILE_READY, [&](const std::any&) { ready = true; });
+    const auto stale = client.checkout_machine_file("KEY-123");
+    EXPECT_EQ(stale.error_code(), ErrorCode::ValidationFailed);
+    EXPECT_FALSE(ready.load());
+    const auto cached = peer.get_machine_file();
+    ASSERT_TRUE(cached.has_value());
+    EXPECT_EQ(cached->certificate, newer.certificate);
+}
+
+TEST_F(CustomerWorkflowReview, SharedRefreshDoesNotTrustAnInvalidOrUnrelatedPriorGrant) {
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    FileStorage peer(path_.string());
+    auto damaged = machine_;
+    damaged.certificate = "unreadable";
+    damaged.issued_at = std::chrono::system_clock::now() + std::chrono::hours(24);
+    ASSERT_TRUE(peer.set_machine_file(damaged));
+    ASSERT_TRUE(client.checkout_machine_file("KEY-123").is_ok());
+    auto cached = peer.get_machine_file();
+    ASSERT_TRUE(cached.has_value());
+    EXPECT_EQ(cached->certificate, machine_.certificate);
+    std::string pin;
+    auto other = build_test_machine_file("OTHER", config_.device_id, &pin,
+                                         kTestSigningSeed, std::time(nullptr) + 1);
+    ASSERT_TRUE(peer.set_machine_file(other));
+    ASSERT_TRUE(client.checkout_machine_file("KEY-123").is_ok());
+    cached = peer.get_machine_file();
+    ASSERT_TRUE(cached.has_value());
+    EXPECT_EQ(cached->certificate, machine_.certificate);
+}
+
+TEST_F(CustomerWorkflowReview, SharedRefreshDoesNotRestoreAReleasedDevice) {
+    config_.timeout_seconds = 20;
+    config_.signing_public_key = public_key_;
+    Client host(config_), peer(config_);
+    ASSERT_TRUE(host.activate("KEY-123").is_ok());
+    std::atomic<bool> ready{false};
+    host.on(events::MACHINE_FILE_READY, [&](const std::any&) { ready = true; });
+    pause_next_ = true;
+    auto delayed = std::async(std::launch::async, [&] {
+        return host.checkout_machine_file("KEY-123");
+    });
+    const auto started = received_.get_future().wait_for(std::chrono::seconds(5));
+    const auto released = peer.deactivate("KEY-123", config_.device_id);
+    release_.set_value();
+    ASSERT_EQ(started, std::future_status::ready);
+    ASSERT_TRUE(released.is_ok());
+    EXPECT_EQ(delayed.get().error_code(), ErrorCode::ValidationFailed);
+    EXPECT_FALSE(ready.load());
+    FileStorage storage(path_.string());
+    EXPECT_FALSE(storage.get_license());
+    EXPECT_FALSE(storage.get_machine_file());
+    EXPECT_FALSE(Client(config_).restore_license().success);
+}
+
+TEST_F(CustomerWorkflowReview, SharedRefreshRespectsPeerResetAndReplacement) {
+    config_.timeout_seconds = 20;
+    config_.signing_public_key = public_key_;
+    Client host(config_), peer(config_);
+    ASSERT_TRUE(host.activate("KEY-123").is_ok());
+    pause_next_ = true;
+    auto delayed = std::async(std::launch::async, [&] {
+        return host.checkout_machine_file("KEY-123");
+    });
+    const auto started = received_.get_future().wait_for(std::chrono::seconds(5));
+    peer.reset();
+    FileStorage storage(path_.string());
+    const bool saved = storage.set_license(build_cached_license("OTHER", config_.device_id));
+    release_.set_value();
+    ASSERT_EQ(started, std::future_status::ready);
+    ASSERT_TRUE(saved);
+    EXPECT_EQ(delayed.get().error_code(), ErrorCode::ValidationFailed);
+    ASSERT_TRUE(storage.get_license());
+    EXPECT_EQ(storage.get_license()->license_key, "OTHER");
+    EXPECT_FALSE(storage.get_machine_file());
+}
+
+
+TEST_F(CustomerWorkflowReview, SharedRefreshDeclinesAnOverlappingSameSecondAndAcceptsARetry) {
+    config_.timeout_seconds = 20;
+    config_.signing_public_key = public_key_;
+    const auto now = std::time(nullptr);
+    machine_ = build_test_machine_file("KEY-123", config_.device_id, &public_key_,
+                                       kTestSigningSeed, now, 0);
+    Client host(config_);
+    ASSERT_TRUE(host.activate("KEY-123").is_ok());
+    FileStorage peer(path_.string());
+    pause_next_ = true;
+    auto delayed = std::async(std::launch::async, [&] {
+        return host.checkout_machine_file("KEY-123", "", 1, 0);
+    });
+    const auto started = received_.get_future().wait_for(std::chrono::seconds(5));
+    std::string pin;
+    auto other = build_test_machine_file("KEY-123", config_.device_id, &pin,
+                                         kTestSigningSeed, now, 3600);
+    const bool saved = peer.set_machine_file(other);
+    release_.set_value();
+    ASSERT_EQ(started, std::future_status::ready);
+    ASSERT_TRUE(saved);
+    EXPECT_EQ(delayed.get().error_code(), ErrorCode::ValidationFailed);
+    ASSERT_TRUE(peer.get_machine_file());
+    EXPECT_EQ(peer.get_machine_file()->certificate, other.certificate);
+    // A non-overlapping checkout may remove grace in that same signed second.
+    ASSERT_TRUE(host.checkout_machine_file("KEY-123", "", 1, 0).is_ok());
+    ASSERT_TRUE(peer.get_machine_file());
+    EXPECT_EQ(peer.get_machine_file()->certificate, machine_.certificate);
+}
+
+TEST_F(CustomerWorkflowReview, SharedRefreshCannotUndoPeerReleaseWithDelayedValidation) {
+    config_.timeout_seconds = 20;
+    config_.signing_public_key = public_key_;
+    Client host(config_), peer(config_);
+    ASSERT_TRUE(host.activate("KEY-123").is_ok());
+    pause_next_ = true;
+    auto delayed = std::async(std::launch::async, [&] { return host.validate("KEY-123"); });
+    const auto started = received_.get_future().wait_for(std::chrono::seconds(5));
+    const auto released = peer.deactivate("KEY-123", config_.device_id);
+    release_.set_value();
+    ASSERT_EQ(started, std::future_status::ready);
+    ASSERT_TRUE(released.is_ok());
+    EXPECT_EQ(delayed.get().error_code(), ErrorCode::ValidationFailed);
+    EXPECT_FALSE(host.get_status().valid);
+    FileStorage storage(path_.string());
+    EXPECT_FALSE(storage.get_license());
+    EXPECT_FALSE(storage.get_machine_file());
+}
+
+TEST_F(CustomerWorkflowReview, SharedRefreshCannotUndoPeerReleaseWithDelayedActivation) {
+    config_.timeout_seconds = 20;
+    config_.signing_public_key = public_key_;
+    Client host(config_), peer(config_);
+    ASSERT_TRUE(host.activate("KEY-123").is_ok());
+    pause_next_ = true;
+    auto delayed = std::async(std::launch::async, [&] { return host.activate("KEY-123"); });
+    const auto started = received_.get_future().wait_for(std::chrono::seconds(5));
+    const auto released = peer.deactivate("KEY-123", config_.device_id);
+    release_.set_value();
+    ASSERT_EQ(started, std::future_status::ready);
+    ASSERT_TRUE(released.is_ok());
+    EXPECT_EQ(delayed.get().error_code(), ErrorCode::ValidationFailed);
+    FileStorage storage(path_.string());
+    EXPECT_FALSE(storage.get_license());
+    EXPECT_FALSE(storage.get_machine_file());
+}
+
+
+TEST_F(CustomerWorkflowReview, SharedRefreshNoticesReleaseEvenBeforeFirstResponse) {
+    config_.timeout_seconds = 20;
+    config_.signing_public_key = public_key_;
+    Client host(config_), peer(config_);
+    pause_next_ = true;
+    auto delayed = std::async(std::launch::async, [&] { return host.activate("KEY-123"); });
+    const auto started = received_.get_future().wait_for(std::chrono::seconds(5));
+    const auto released = peer.deactivate("KEY-123", config_.device_id);
+    release_.set_value();
+    ASSERT_EQ(started, std::future_status::ready);
+    ASSERT_TRUE(released.is_ok());
+    EXPECT_EQ(delayed.get().error_code(), ErrorCode::ValidationFailed);
+    FileStorage storage(path_.string());
+    EXPECT_FALSE(storage.get_license());
+    EXPECT_FALSE(storage.get_machine_file());
+    EXPECT_TRUE(host.activate("KEY-123").is_ok());
+    EXPECT_TRUE(storage.get_machine_file());
+}
+
+TEST_F(CustomerWorkflowReview, SharedRefreshDoesNotReplaceAGrantChangedByAnotherSigner) {
+    config_.timeout_seconds = 20;
+    config_.signing_public_key = public_key_;
+    Client host(config_);
+    ASSERT_TRUE(host.activate("KEY-123").is_ok());
+    pause_next_ = true;
+    auto delayed = std::async(std::launch::async, [&] {
+        return host.checkout_machine_file("KEY-123");
+    });
+    const auto started = received_.get_future().wait_for(std::chrono::seconds(5));
+    auto other_signer = kTestSigningSeed;
+    other_signer[0] ^= 1;
+    std::string new_pin;
+    const auto replacement = build_test_machine_file("KEY-123", config_.device_id, &new_pin,
+                                                      other_signer);
+    FileStorage peer(path_.string());
+    const auto saved = peer.set_machine_file(replacement);
+    release_.set_value();
+    ASSERT_EQ(started, std::future_status::ready);
+    ASSERT_TRUE(saved);
+    EXPECT_EQ(delayed.get().error_code(), ErrorCode::ValidationFailed);
+    ASSERT_TRUE(peer.get_machine_file());
+    EXPECT_EQ(peer.get_machine_file()->certificate, replacement.certificate);
+}
+
+TEST_F(CustomerWorkflowReview, ResetDuringMissingActivationResponseSupersedesDeactivation) {
+    config_.timeout_seconds = 20;
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    deactivate_error_ = R"({"error":{"code":"not_found","message":"Activation not found."}})";
+    deactivate_status_ = 404;
+    reset_during(client, [&] { return client.deactivate("KEY-123", config_.device_id); });
+}
+
+TEST_F(CustomerWorkflowReview, ReentrantDenialSuppressesPendingOfflineSuccess) {
+    config_.signing_public_key = public_key_;
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    ASSERT_TRUE(client.validate("KEY-123").value().valid);
+    std::atomic<bool> denied{false};
+    std::atomic<unsigned> successes{0};
+    client.on(events::VALIDATION_OFFLINE_SUCCESS, [&](const std::any&) { ++successes; });
+    client.on(events::NETWORK_OFFLINE, [&](const std::any&) {
+        if (denied.exchange(true))
+            return;
+        stall_validate_ = false;
+        deny_status_ = 200;
+        EXPECT_FALSE(client.validate("KEY-123").value().valid);
+    });
+    stall_validate_ = true;
+    const auto result = client.validate("KEY-123");
+    ASSERT_TRUE(denied.load());
+    EXPECT_EQ(successes.load(), 0u);
+    EXPECT_TRUE(result.is_error() || !result.value().valid);
+    EXPECT_NE(client.get_client_status(), ClientStatus::OfflineValid);
+}
+
+#ifndef _WIN32
+TEST_F(CustomerWorkflowReview, FreshAcceptanceSupersedesOnlyTheUnwritableDenialInThisSession) {
+    config_.signing_public_key = public_key_;
+    const auto cache = path_ / "cache";
+    config_.storage_path = cache.string();
+    Client client(config_);
+    ASSERT_TRUE(client.activate("KEY-123").is_ok());
+    deny_status_ = 403;
+    ASSERT_TRUE(client.validate("KEY-123").is_error());
+    // FileStorage refuses writes through a symlinked root. Keep the synthetic
+    // folder readable, as on a volume made read-only between two validations.
+    std::filesystem::rename(cache, path_ / "readonly");
+    std::filesystem::create_directory_symlink(path_ / "readonly", cache);
+    FileStorage store(cache.string());
+    auto old = store.get_license();
+    ASSERT_TRUE(old && old->validation && !old->validation->valid);
+    ASSERT_FALSE(store.set_license(*old));
+    deny_status_ = 0;
+    ASSERT_TRUE(client.validate("KEY-123").value().valid);
+    server_.stop();
+    if (thread_.joinable()) thread_.join();
+    auto result = client.validate("KEY-123");
+    ASSERT_TRUE(result.is_ok()) << result.error_message();
+    EXPECT_TRUE(result.value().valid);
+    EXPECT_TRUE(client.restore_license().success);
+    EXPECT_FALSE(Client(config_).restore_license().success);
+    // A newer decision on disk from another instance must take precedence.
+    old->last_validated += std::chrono::seconds(1);
+    ASSERT_TRUE(FileStorage((path_ / "readonly").string()).set_license(*old));
+    EXPECT_FALSE(client.restore_license().success);
+}
+#endif
 
 TEST_F(CustomerWorkflowReview, NonDenialErrorsKeepTheirOfflineFallback) {
     // Only the listed codes are denials; an unrelated invalid result followed by
@@ -1467,8 +2498,11 @@ TEST_F(ClientTest, SyncOfflineAssetsCanFetchLegacyTokenWhenExplicitlyEnabled) {
             R"({"object":"validation_result","valid":true,"code":"license_valid","message":"ok","license":{"key":"VALID-KEY","status":"active","mode":"hardware_locked","plan_key":"pro","seat_limit":1,"active_seats":1,"product":{"slug":"test_product","name":"Test Product"}}})",
             "application/json");
     });
-    server.Post("/api/v1/products/test_product/licenses/machine-file", [&](const httplib::Request&,
+    server.Post("/api/v1/products/test_product/licenses/machine-file", [&](const httplib::Request& req,
                                                                            httplib::Response& res) {
+        const auto body = nlohmann::json::parse(req.body);
+        EXPECT_FALSE(body.contains("ttl"));
+        EXPECT_FALSE(body.contains("grace_period"));
         machine_file_requests++;
         res.status = 403;
         res.set_content(
@@ -1476,7 +2510,8 @@ TEST_F(ClientTest, SyncOfflineAssetsCanFetchLegacyTokenWhenExplicitlyEnabled) {
             "application/json");
     });
     server.Post("/api/v1/products/test_product/licenses/offline-token",
-                [&](const httplib::Request&, httplib::Response& res) {
+                [&](const httplib::Request& req, httplib::Response& res) {
+                    EXPECT_FALSE(nlohmann::json::parse(req.body).contains("ttl_days"));
                     offline_token_requests++;
                     res.status = 200;
                     res.set_content(json::offline_token_to_json(offline_token), "application/json");

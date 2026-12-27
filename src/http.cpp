@@ -19,15 +19,9 @@
 
 namespace licenseseat {
 namespace http {
-namespace {
+namespace detail {
 
-constexpr std::size_t MAX_BASE_URL_BYTES = 2048;
-constexpr std::size_t MAX_REQUEST_TARGET_BYTES = 8192;
-constexpr std::size_t MAX_API_KEY_BYTES = 4096;
-constexpr int MAX_TIMEOUT_SECONDS = 300;
-constexpr int MAX_RETRIES = 5;
-constexpr int MAX_RETRY_INTERVAL_MS = 60000;
-
+// Impl stores this type, so it needs consistent linkage in the single-header build.
 struct ParsedUrl {
     bool valid = false;
     bool https = false;
@@ -37,6 +31,19 @@ struct ParsedUrl {
     std::string base_path;
     std::string error;
 };
+
+} // namespace detail
+
+namespace {
+
+using detail::ParsedUrl;
+
+constexpr std::size_t MAX_BASE_URL_BYTES = 2048;
+constexpr std::size_t MAX_REQUEST_TARGET_BYTES = 8192;
+constexpr std::size_t MAX_API_KEY_BYTES = 4096;
+constexpr int MAX_TIMEOUT_SECONDS = 300;
+constexpr int MAX_RETRIES = 5;
+constexpr int MAX_RETRY_INTERVAL_MS = 60000;
 
 bool contains_unsafe_text(const std::string& value) {
     return std::any_of(value.begin(), value.end(), [](unsigned char character) {
@@ -543,9 +550,19 @@ class HttpClient::Impl {
                     break;
 #if LICENSESEAT_HTTP_HAS_SSL
                 case httplib::Error::SSLConnection:
+                    response.transport_error = ErrorCode::SSLError;
                     response.error_message = "TLS connection failed";
                     break;
+                case httplib::Error::SSLLoadingCerts:
+                    response.transport_error = ErrorCode::SSLError;
+                    response.error_message = "TLS trust store could not be loaded";
+                    break;
+                case httplib::Error::SSLServerHostnameVerification:
+                    response.transport_error = ErrorCode::SSLError;
+                    response.error_message = "TLS certificate hostname does not match the API host";
+                    break;
                 case httplib::Error::SSLServerVerification:
+                    response.transport_error = ErrorCode::SSLError;
                     response.error_message = "TLS certificate verification failed";
                     break;
 #endif
