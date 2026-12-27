@@ -87,7 +87,7 @@ jobs:
               return licenseseat::crypto::base64_decode(encoded) == input ? 0 : 1;
           }
           EOF
-          g++ -std=c++17 \
+          g++ -std=c++17 -Werror=subobject-linkage \
             -DCPPHTTPLIB_OPENSSL_SUPPORT \
             -I. -Ideps \
             "${RUNNER_TEMP}/test.cpp" \

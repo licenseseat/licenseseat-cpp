@@ -12,6 +12,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -121,6 +122,15 @@ class FileStorage : public StorageInterface {
     void clear_all() override;
 
   private:
+    friend class Client;
+    // Called only by the core. The predicate performs local checks, never I/O
+    // over the network or application callbacks, while writers are excluded.
+    bool set_license_if(const CachedLicense& license, const std::function<bool()>& current);
+    std::string reset_marker();
+    void mark_reset() noexcept;
+    bool set_machine_file_if(const MachineFile& file, const std::function<bool()>& current);
+    bool set_offline_token_if(const OfflineToken& token, const std::function<bool()>& current);
+
     std::filesystem::path get_license_path() const;
     std::filesystem::path get_offline_token_path() const;
     std::filesystem::path get_machine_file_path() const;

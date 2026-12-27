@@ -388,8 +388,14 @@ TEST(IntegrationSourceGuardTest, JuceAdaptersUseManagedCoreWithoutDetachedOwners
 
     ASSERT_FALSE(wrapper.empty());
     ASSERT_FALSE(compatibility.empty());
-    EXPECT_NE(wrapper.find("licenseseat::Client"), std::string::npos);
-    EXPECT_NE(compatibility.find("licenseseat::Client"), std::string::npos);
+    const auto session = read_repository_file("integrations/juce/Source/LicenseSeatJuceSession.h");
+    EXPECT_NE(session.find("licenseseat::Client client;"), std::string::npos);
+    EXPECT_EQ(session.find(".detach()"), std::string::npos);
+    for (const auto* adapter : {&wrapper, &compatibility}) {
+        EXPECT_NE(adapter->find("licenseseat_juce::Session"), std::string::npos);
+        EXPECT_NE(adapter->find("restore_license_async"), std::string::npos);
+        EXPECT_EQ(adapter->find("MACAddress"), std::string::npos);
+    }
     EXPECT_EQ(wrapper.find(".detach()"), std::string::npos);
     EXPECT_EQ(compatibility.find(".detach()"), std::string::npos);
     EXPECT_EQ(compatibility.find("readEntireStreamAsString"), std::string::npos);

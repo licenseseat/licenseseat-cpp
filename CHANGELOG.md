@@ -4,8 +4,41 @@ All notable changes to the LicenseSeat C++ SDK will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `activate_with_details` and `activate_with_details_async` expose the server's optional activation error code per call. The `activation:error` event keeps its message and adds a validated `code` when present. Both JUCE adapters offer detailed callbacks. Existing activation signatures, result layouts and error values are unchanged.
+
 ### Fixed
 
+- Coordinate shared per-user cache writes across C++ plug-in hosts. Delayed checkouts preserve newer signed grants, including a shorter lifetime or zero grace. An overlapping checkout with ambiguous ordering reports a validation error so the host can restore and retry.
+- A local release or reset supersedes delayed activation, validation and offline-grant writes by other clients sharing that installation. Legacy token readiness now requires a successful local save.
+
+## [0.9.0] - 2026-12-27
+
+### Binary compatibility
+
+- Rebuild host applications and plugins against matching 0.9 headers and binaries. Public C++ data structures changed layout. The shared library now uses ABI 0.9 and CMake rejects requests for a different 0.x minor.
+
+### Added
+
+- Set `software_version` independently of optional telemetry for activation, validation, heartbeats and offline-grant requests. Online entitlements preserve the optional minimum and upper version bounds.
+- Request 0–30 grace days at machine-file checkout, including an explicit zero. Existing calls keep the server default.
+- The JUCE adapters restore a session asynchronously with a stable device ID. The Python example runs the native verifier as a local subprocess with a pinned public key.
+
+### Fixed
+
+- Automatic refresh now follows the plan's default lifetime for machine files and optional legacy tokens. The reported offline deadline includes any earlier license expiry for both formats.
+- A license waiting for its first online activation now maps the server's `not_started` error to `LicenseNotStarted`. A cached grant cannot override this refusal.
+- The single-header build works with GCC treating linkage warnings as errors. Its example enables HTTPS and lists the required HTTP header for offline builds.
+- A reset in a synchronous offline callback stops pending checkout and suppresses stale validation results and machine-file readiness events.
+- Resetting, replacing or releasing a local session invalidates pending writes. Delayed responses cannot restore a previous session or its offline artifacts. Superseded operations report a validation error. Local deactivation stops background checks.
+- Restoring from a cached grant reports offline status even when the health endpoint worked but validation lost connectivity.
+- Offline validation requires the requested key and device to match this machine's signed grant. A query for another device cannot replace the local session.
+- Recheck the license and verified offline deadlines while the process runs. Offline validation now populates the current license from the verified grant.
+- A server rejection after a remote seat release prevents offline fallback, including after a restart. A successful online validation restores eligibility.
+- Respect a new server denial received during offline event delivery. A later successful online check supersedes an unwritable denial for that same session and device.
+- Return `already_deactivated` on deactivation for HTTP 404 `activation_not_found` or the exact legacy `not_found` and `Activation not found.` pair. Keep other 404s as errors and leave the timestamp unset when the seat was already absent.
+- Return `SSLError` for a failed TLS handshake, certificate, hostname or trust store. Map HTTP 408 to `ConnectionTimeout` and version denials to `PermissionDenied`.
 - API errors now map to their `ErrorCode` for the codes the server actually sends.
   `error_code_to_error_code` only knew `license_expired`, `license_revoked`,
   `license_suspended`, `license_not_active`, `missing_parameter` and `forbidden`,

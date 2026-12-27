@@ -23,7 +23,32 @@
 
 namespace licenseseat {
 
+namespace detail {
+
+// Impl stores this type, so it needs consistent linkage in the single-header build.
+struct WorkerSignal final {
+    std::atomic<bool> running{true};
+    std::mutex mutex;
+    std::condition_variable cv;
+
+    bool stop() {
+        bool was_running = false;
+        {
+            // Coordinate the predicate transition with wait_for's mutex so a
+            // stop cannot land between its predicate check and sleeping.
+            std::lock_guard<std::mutex> lock(mutex);
+            was_running = running.exchange(false);
+        }
+        cv.notify_all();
+        return was_running;
+    }
+};
+
+} // namespace detail
+
 namespace {
+
+using detail::WorkerSignal;
 
 bool is_safe_text(const std::string& value, std::size_t maximum) {
     if (value.empty() || value.size() > maximum)
@@ -31,6 +56,17 @@ bool is_safe_text(const std::string& value, std::size_t maximum) {
     return std::none_of(value.begin(), value.end(), [](unsigned char character) {
         return character < 0x20 || character > 0x7e;
     });
+}
+
+// Preserve future machine-readable codes without propagating free-form server text as a code.
+bool is_valid_api_error_code(std::string_view code) {
+    const auto alnum = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    };
+    return !code.empty() && code.size() <= 100 && alnum(code.front()) &&
+           std::all_of(code.begin() + 1, code.end(), [alnum](char c) {
+               return alnum(c) || c == '_' || c == '-' || c == '.' || c == ':';
+           });
 }
 
 bool is_valid_utf8(std::string_view value) {
@@ -145,24 +181,6 @@ bool valid_timer_interval(double seconds) {
     return std::isfinite(seconds) && seconds >= 0.0 && seconds <= MAX_TIMER_INTERVAL_SECONDS;
 }
 
-struct WorkerSignal final {
-    std::atomic<bool> running{true};
-    std::mutex mutex;
-    std::condition_variable cv;
-
-    bool stop() {
-        bool was_running = false;
-        {
-            // Coordinate the predicate transition with wait_for's mutex so a
-            // stop cannot land between its predicate check and sleeping.
-            std::lock_guard<std::mutex> lock(mutex);
-            was_running = running.exchange(false);
-        }
-        cv.notify_all();
-        return was_running;
-    }
-};
-
 thread_local const void* auto_validation_worker_owner = nullptr;
 thread_local const void* heartbeat_worker_owner = nullptr;
 thread_local const void* network_recheck_worker_owner = nullptr;
@@ -238,7 +256,9 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
 
         // Initialize storage
         if (!config_.storage_path.empty()) {
-            storage_ = std::make_unique<FileStorage>(config_.storage_path, config_.storage_prefix);
+            auto files = std::make_unique<FileStorage>(config_.storage_path, config_.storage_prefix);
+            files_ = files.get();
+            storage_ = std::move(files);
 
             // Discover cached state, but do not expose it as authority until
             // restore_license() verifies it online or cryptographically.
@@ -339,17 +359,59 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         return Result<T>::error(context.error_code, context.error_message);
     }
 
+    std::uint64_t generation() const { return session_generation_.load(); }
+
+    template <typename T> static Result<T> superseded() {
+        return Result<T>::error(ErrorCode::ValidationFailed,
+                                "The license session changed during the request");
+    }
+
+    struct SharedSession {
+        std::string reset_marker;
+        std::string license_key;
+        std::string device;
+    };
+
+    SharedSession observe_session() const {
+        SharedSession snapshot;
+        if (files_) {
+            snapshot.reset_marker = files_->reset_marker();
+            if (const auto identity = files_->get_license()) {
+                snapshot.license_key = identity->license_key;
+                snapshot.device = identity->device_id;
+            }
+        }
+        return snapshot;
+    }
+
+    bool session_unchanged(const SharedSession& before, const std::string& requested_key) const {
+        if (!files_)
+            return true;
+        const auto after = observe_session();
+        if (before.reset_marker != after.reset_marker)
+            return false;
+        // Two hosts can discover the same installation for the first time.
+        if (before.license_key.empty() && constant_time_equal(after.license_key, requested_key) &&
+            (after.device.empty() || constant_time_equal(after.device, device_id_)))
+            return true;
+        return constant_time_equal(before.license_key, after.license_key) &&
+               constant_time_equal(before.device, after.device);
+    }
+
     // ========== Synchronous API ==========
 
     Result<ValidationResult> validate(const std::string& license_key,
-                                      const std::string& device_id_param) {
+                                      const std::string& device_id_param, std::uint64_t session) {
         auto request = prepare_license_request_context(license_key, device_id_param, false, true);
         if (!request.ok) {
             return request_context_error<ValidationResult>(request);
         }
 
+        const auto observed = observe_session();
         event_bus_.emit(events::VALIDATION_START,
                         std::map<std::string, std::string>{{"license_key", license_key}});
+        if (session != generation())
+            return superseded<ValidationResult>();
 
         // Make HTTP call without holding mutex
         auto body = json::build_validate_request(request.fingerprint);
@@ -359,6 +421,19 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                                   body, true);
 
         if (!response.success) {
+            std::unique_lock<std::mutex> commit(session_commit_mutex_);
+            if (session != generation())
+                return superseded<ValidationResult>();
+            // A lookup for another device/key must neither authorize it from
+            // this machine's cache nor replace this machine's last decision.
+            if (!matches_local_session(license_key, request.fingerprint)) {
+                if (!response.error_message.empty()) {
+                    return Result<ValidationResult>::error(ErrorCode::NetworkError,
+                                                           response.error_message);
+                }
+                return handle_error_response<ValidationResult>(response);
+            }
+
             // An authoritative denial (any status, e.g. 403 not_entitled, 422
             // product_mismatch, 501 floating_not_implemented) is the decision:
             // record it so no later outage or relaunch falls back past it.
@@ -368,9 +443,19 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                     auto err = handle_error_response<ValidationResult>(response);
                     const auto denied = record_authoritative_denial(
                         license_key, request.fingerprint, *denial_code, err.error_message());
+                    commit.unlock();
                     event_bus_.emit(events::VALIDATION_FAILED, denied);
                     return err;
                 }
+            }
+
+            if (is_revocation_error(response)) {
+                clear_session();
+                commit.unlock();
+                auto err = handle_error_response<ValidationResult>(response);
+                event_bus_.emit(events::LICENSE_REVOKED, std::map<std::string, std::string>{
+                                                             {"reason", err.error_message()}});
+                return err;
             }
 
             // Check for authentication failure (401) - emit auth-failed event (matches Swift SDK)
@@ -384,6 +469,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                     std::lock_guard<std::mutex> lock(mutex_);
                     cached_validation_ = failed_validation;
                 }
+                commit.unlock();
                 event_bus_.emit(events::VALIDATION_AUTH_FAILED,
                                 std::map<std::string, std::string>{
                                     {"licenseKey", license_key},
@@ -394,18 +480,11 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                 return err;
             }
 
-            // Check if this is a revocation (4xx error except 401/429)
-            if (is_revocation_error(response)) {
-                purge_cache_on_revocation();
-                auto err = handle_error_response<ValidationResult>(response);
-                event_bus_.emit(events::LICENSE_REVOKED, std::map<std::string, std::string>{
-                                                             {"reason", err.error_message()}});
-                return err;
-            }
-
             // Check if we should fallback to offline
+            commit.unlock();
             if (should_fallback_to_offline(response)) {
-                auto offline_result = verify_cached_offline();
+                int64_t valid_until = 0;
+                auto offline_result = verify_cached_offline(license_key, valid_until);
                 bool should_emit_network_offline = false;
                 if (offline_result.is_ok() && offline_result.value().valid) {
                     // Update cached state so get_client_status() returns OfflineValid,
@@ -413,11 +492,16 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                     // under the same lock the latch is set with).
                     std::optional<ValidationResult> late_denial;
                     {
+                        std::lock_guard<std::mutex> recheck(session_commit_mutex_);
+                        if (session != generation())
+                            return superseded<ValidationResult>();
                         std::lock_guard<std::mutex> lock(mutex_);
                         if (denial_latch_.has_value()) {
                             late_denial = denial_latch_;
                         } else {
                             cached_validation_ = offline_result.value();
+                            cached_license_ = offline_result.value().license;
+                            offline_authority_until_ = valid_until;
                             is_online_ = false;
                             should_emit_network_offline = request.was_online;
                         }
@@ -432,11 +516,21 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                         event_bus_.emit(events::NETWORK_OFFLINE,
                                         std::map<std::string, std::string>{});
                     }
+                    // Callbacks run synchronously. A nested validation may have
+                    // just reset the session or received an authoritative denial.
+                    if (session != generation())
+                        return superseded<ValidationResult>();
+                    if (auto denial = recorded_authoritative_denial())
+                        return Result<ValidationResult>::ok(denied_offline_result(*denial));
                     event_bus_.emit(events::VALIDATION_OFFLINE_SUCCESS, offline_result.value());
+                    if (session != generation())
+                        return superseded<ValidationResult>();
+                    if (auto denial = recorded_authoritative_denial())
+                        return Result<ValidationResult>::ok(denied_offline_result(*denial));
 
                     // Start network recheck to auto-reconnect when server is back
-                    if (should_emit_network_offline) {
-                        start_network_recheck();
+                    if (should_emit_network_offline && session == generation()) {
+                        start_network_recheck(session);
                     }
 
                     return offline_result;
@@ -446,6 +540,9 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                 }
             }
 
+            commit.lock();
+            if (session != generation())
+                return superseded<ValidationResult>();
             if (response.error_message.empty()) {
                 auto err = handle_error_response<ValidationResult>(response);
                 ValidationResult failed_validation;
@@ -456,6 +553,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                     std::lock_guard<std::mutex> lock(mutex_);
                     cached_validation_ = failed_validation;
                 }
+                commit.unlock();
                 event_bus_.emit(events::VALIDATION_ERROR,
                                 std::map<std::string, std::string>{{"error", err.error_message()}});
                 return err;
@@ -470,16 +568,11 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                 cached_validation_ = failed_validation;
                 is_online_ = false;
             }
+            commit.unlock();
             if (request.was_online) {
                 event_bus_.emit(events::NETWORK_OFFLINE, std::map<std::string, std::string>{});
             }
-            return Result<ValidationResult>::error(ErrorCode::NetworkError, response.error_message);
-        }
-
-        // Success - update state with mutex
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            is_online_ = true;
+            return Result<ValidationResult>::error(response.transport_error, response.error_message);
         }
 
         // Parse response
@@ -507,12 +600,31 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                 throw std::invalid_argument("Invalid validation response is missing a safe code");
             }
 
+            std::unique_lock<std::mutex> commit(session_commit_mutex_);
+            if (session != generation())
+                return superseded<ValidationResult>();
+            is_online_ = true;
+            const bool local = matches_local_session(license_key, request.fingerprint);
+            if (!constant_time_equal(request.fingerprint, device_id_) || (!result.valid && !local)) {
+                commit.unlock();
+                event_bus_.emit(result.valid ? events::VALIDATION_SUCCESS : events::VALIDATION_FAILED,
+                                result);
+                return Result<ValidationResult>::ok(std::move(result));
+            }
+
+            // Do not publish an in-flight approval after another host has
+            // released or replaced the shared installation.
+            if (result.valid &&
+                !update_storage_license(license_key, request.fingerprint, result, observed))
+                return superseded<ValidationResult>();
+
             // Check for revocation (valid: false with code: "revoked" or "suspended")
-            if (!result.valid && is_revocation_code(result.code)) {
-                purge_cache_on_revocation();
-                event_bus_.emit(events::LICENSE_REVOKED,
-                                std::map<std::string, std::string>{{"code", result.code},
-                                                                   {"message", result.message}});
+            const bool revoked = !result.valid && is_revocation_code(result.code);
+            if (revoked) {
+                clear_session();
+            } else if (result.valid && !local) {
+                retire_session_workers();
+                ++session_generation_;
             }
 
             // Cache the result
@@ -526,13 +638,18 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
             }
 
             if (result.valid) {
-                clear_denial_latch();
-                update_storage_license(license_key, request.fingerprint, result);
+                commit.unlock();
                 event_bus_.emit(events::VALIDATION_SUCCESS, result);
             } else {
                 if (is_authoritative_denial_code(result.code)) {
                     record_authoritative_denial(license_key, request.fingerprint, result.code,
                                                 result.message);
+                }
+                commit.unlock();
+                if (revoked) {
+                    event_bus_.emit(events::LICENSE_REVOKED,
+                                    std::map<std::string, std::string>{{"code", result.code},
+                                                                       {"message", result.message}});
                 }
                 event_bus_.emit(events::VALIDATION_FAILED, result);
             }
@@ -544,25 +661,30 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         }
     }
 
-    Result<Activation> activate(const std::string& license_key, const std::string& device_id_param,
-                                const std::string& device_name, const Metadata& metadata) {
+    ActivationDetails activate_with_details(const std::string& license_key,
+                                            const std::string& device_id_param,
+                                            const std::string& device_name,
+                                            const Metadata& metadata, std::uint64_t session) {
         auto request = prepare_license_request_context(license_key, device_id_param, true, false,
                                                        true, "Device ID is required");
         if (!request.ok) {
-            return request_context_error<Activation>(request);
+            return {request_context_error<Activation>(request)};
         }
         if (!is_safe_user_text(device_name, 255, true)) {
-            return Result<Activation>::error(ErrorCode::InvalidParameter,
-                                             "Device name is invalid or too long");
+            return {Result<Activation>::error(ErrorCode::InvalidParameter,
+                                              "Device name is invalid or too long")};
         }
         if (!is_safe_metadata(metadata)) {
-            return Result<Activation>::error(ErrorCode::InvalidParameter,
-                                             "Metadata is invalid or too large");
+            return {Result<Activation>::error(ErrorCode::InvalidParameter,
+                                              "Metadata is invalid or too large")};
         }
 
+        const auto observed = observe_session();
         event_bus_.emit(events::ACTIVATION_START,
                         std::map<std::string, std::string>{{"license_key", license_key},
                                                            {"device_id", request.fingerprint}});
+        if (session != generation())
+            return {superseded<Activation>()};
 
         // Make HTTP call without holding mutex
         auto body = json::build_activate_request(request.fingerprint, device_name, metadata);
@@ -572,12 +694,15 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
 
         if (!response.success) {
             if (response.error_message.empty()) {
-                auto err = handle_error_response<Activation>(response);
-                event_bus_.emit(events::ACTIVATION_ERROR,
-                                std::map<std::string, std::string>{{"error", err.error_message()}});
-                return err;
+                std::optional<std::string> code;
+                auto err = handle_error_response<Activation>(response, &code);
+                Metadata event{{"error", err.error_message()}};
+                if (code)
+                    event.emplace("code", *code);
+                event_bus_.emit(events::ACTIVATION_ERROR, std::move(event));
+                return {std::move(err), std::move(code)};
             }
-            return Result<Activation>::error(ErrorCode::NetworkError, response.error_message);
+            return {Result<Activation>::error(response.transport_error, response.error_message)};
         }
 
         // Parse response
@@ -594,44 +719,64 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                 throw std::invalid_argument("Activation response identity is inconsistent");
             }
 
-            // Update state with mutex
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                current_activation_ = activation;
-            }
-
             // Persist only a resume identity for this machine. An activation is
             // not a validation result, and these untrusted disk fields must never
             // grant offline authority without a verified signed artifact.
             if (constant_time_equal(request.fingerprint, device_id_)) {
+                std::lock_guard<std::mutex> commit(session_commit_mutex_);
+                if (session != generation() || !session_unchanged(observed, license_key))
+                    return {superseded<Activation>()};
                 auto cached = storage_->get_license();
-                if (!cached || cached->license_key != license_key ||
-                    cached->device_id != request.fingerprint) {
+                const bool replace = !cached || cached->license_key != license_key ||
+                                     cached->device_id != request.fingerprint;
+                if (replace) {
                     CachedLicense identity;
                     identity.license_key = license_key;
                     identity.device_id = request.fingerprint;
                     identity.activated_at = activation.activated_at();
-                    if (!storage_->set_license(identity)) {
-                        return Result<Activation>::error(ErrorCode::FileError,
+                    bool superseded_by_peer = false;
+                    const auto current = [&] {
+                        superseded_by_peer = !session_unchanged(observed, license_key);
+                        return !superseded_by_peer;
+                    };
+                    const bool saved = files_ ? files_->set_license_if(identity, current)
+                                              : storage_->set_license(identity);
+                    if (superseded_by_peer)
+                        return {superseded<Activation>()};
+                    if (!saved) {
+                        return {Result<Activation>::error(ErrorCode::FileError,
                             "Device activated, but the local session could not be saved; "
-                            "check the storage path and retry with the same fingerprint");
+                            "check the storage path and retry with the same fingerprint")};
                     }
                 }
+                if (replace)
+                    retire_session_workers();
+                session = ++session_generation_;
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (replace) {
+                    cached_license_.reset();
+                    cached_validation_.reset();
+                    denial_latch_.reset();
+                    superseded_denial_.reset();
+                    denial_persisted_ = false;
+                }
+                current_activation_ = activation;
             }
 
             event_bus_.emit(events::ACTIVATION_SUCCESS, activation);
 
             // Sync offline assets AFTER releasing the lock to avoid deadlock
-            sync_offline_assets_impl(license_key, request.fingerprint);
+            sync_offline_assets_impl(license_key, request.fingerprint, session);
 
-            return Result<Activation>::ok(std::move(activation));
+            return {Result<Activation>::ok(std::move(activation))};
         } catch (const std::exception& e) {
-            return Result<Activation>::error(ErrorCode::ParseError,
-                                             std::string("Failed to parse response: ") + e.what());
+            return {Result<Activation>::error(
+                ErrorCode::ParseError, std::string("Failed to parse response: ") + e.what())};
         }
     }
 
-    Result<Deactivation> deactivate(const std::string& license_key, const std::string& device_id) {
+    Result<Deactivation> deactivate(const std::string& license_key, const std::string& device_id,
+                                    std::uint64_t session) {
         auto request = prepare_license_request_context(license_key, device_id, true, false, false,
                                                        "Device ID is required");
         if (!request.ok) {
@@ -640,6 +785,8 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
 
         event_bus_.emit(events::DEACTIVATION_START,
                         std::map<std::string, std::string>{{"license_key", license_key}});
+        if (session != generation())
+            return superseded<Deactivation>();
 
         // Make HTTP call without holding mutex
         auto body = json::build_deactivate_request(request.fingerprint);
@@ -648,39 +795,41 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                                       "/licenses/deactivate",
                                   body);
 
-        if (!response.success) {
+        const bool absent = is_missing_activation_response(response);
+        if (!response.success && !absent) {
             if (response.error_message.empty()) {
                 auto err = handle_error_response<Deactivation>(response);
                 event_bus_.emit(events::DEACTIVATION_ERROR,
                                 std::map<std::string, std::string>{{"error", err.error_message()}});
                 return err;
             }
-            return Result<Deactivation>::error(ErrorCode::NetworkError, response.error_message);
+            return Result<Deactivation>::error(response.transport_error, response.error_message);
         }
 
-        // Parse response
         try {
-            auto j = json::parse_strict(response.body);
-            if (!j.is_object() || j.value("object", std::string{}) != "deactivation") {
-                throw std::invalid_argument("Deactivation response has an invalid object type");
-            }
-            auto deactivation = json::parse_deactivation(j);
-            if (deactivation.activation_id.empty() || deactivation.deactivated_at == Timestamp{}) {
-                throw std::invalid_argument("Deactivation response is incomplete");
+            Deactivation deactivation;
+            deactivation.already_deactivated = absent;
+            if (!absent) {
+                auto j = json::parse_strict(response.body);
+                if (!j.is_object() || j.value("object", std::string{}) != "deactivation" ||
+                    j.contains("error") || j.contains("errors")) {
+                    throw std::invalid_argument("Invalid deactivation response");
+                }
+                deactivation = json::parse_deactivation(j);
+                if (deactivation.activation_id.empty() || deactivation.deactivated_at == Timestamp{}) {
+                    throw std::invalid_argument("Deactivation response is incomplete");
+                }
             }
 
-            // Clear cached state with mutex
+            // Match the key and device while checking the generation. A delayed
+            // response for a previous session must not clear a replacement.
             {
-                std::lock_guard<std::mutex> lock(mutex_);
-                current_activation_.reset();
-                cached_license_.reset();
-                cached_validation_.reset();
-                denial_latch_.reset();
-                denial_persisted_ = false;
+                std::lock_guard<std::mutex> commit(session_commit_mutex_);
+                if (session != generation())
+                    return superseded<Deactivation>();
+                if (matches_local_session(license_key, request.fingerprint))
+                    clear_session();
             }
-            storage_->clear_license();
-            storage_->clear_offline_token();
-            storage_->clear_machine_file();
 
             event_bus_.emit(events::DEACTIVATION_SUCCESS, deactivation);
 
@@ -718,20 +867,23 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
 
     void validate_async(const std::string& license_key, AsyncCallback callback,
                         const std::string& device_id) {
-        launch_async([license_key, callback = std::move(callback), device_id](Impl& self) mutable {
-            auto result = self.validate(license_key, device_id);
+        launch_async([license_key, callback = std::move(callback), device_id,
+                      session = generation()](Impl& self) mutable {
+            auto result = self.validate(license_key, device_id, session);
             if (callback) {
                 callback(std::move(result));
             }
         });
     }
 
-    void activate_async(const std::string& license_key, ActivationCallback callback,
-                        const std::string& device_id, const std::string& device_name,
-                        const Metadata& metadata) {
+    void activate_with_details_async(const std::string& license_key,
+                                     ActivationDetailsCallback callback,
+                                     const std::string& device_id, const std::string& device_name,
+                                     const Metadata& metadata) {
         launch_async([license_key, callback = std::move(callback), device_id, device_name,
-                      metadata](Impl& self) mutable {
-            auto result = self.activate(license_key, device_id, device_name, metadata);
+                      metadata, session = generation()](Impl& self) mutable {
+            auto result = self.activate_with_details(license_key, device_id, device_name, metadata,
+                                                     session);
             if (callback)
                 callback(std::move(result));
         });
@@ -739,8 +891,9 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
 
     void deactivate_async(const std::string& license_key, DeactivationCallback callback,
                           const std::string& device_id) {
-        launch_async([license_key, callback = std::move(callback), device_id](Impl& self) mutable {
-            auto result = self.deactivate(license_key, device_id);
+        launch_async([license_key, callback = std::move(callback), device_id,
+                      session = generation()](Impl& self) mutable {
+            auto result = self.deactivate(license_key, device_id, session);
             if (callback)
                 callback(std::move(result));
         });
@@ -749,11 +902,13 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
     // ========== Heartbeat ==========
 
     Result<HeartbeatResponse> heartbeat(const std::string& license_key,
-                                        const std::string& device_id_param) {
+                                        const std::string& device_id_param, std::uint64_t session) {
         auto request = prepare_license_request_context(license_key, device_id_param);
         if (!request.ok) {
             return request_context_error<HeartbeatResponse>(request);
         }
+        if (session != generation())
+            return superseded<HeartbeatResponse>();
 
         // Make HTTP call without holding mutex
         auto body = json::fingerprint_alias_payload(request.fingerprint, true);
@@ -765,13 +920,32 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         if (!response.success) {
             if (response.error_message.empty()) {
                 auto err = handle_error_response<HeartbeatResponse>(response);
+                const auto code = error_response_code(response);
+                bool revoked = false;
+                {
+                    std::lock_guard<std::mutex> commit(session_commit_mutex_);
+                    if (session != generation())
+                        return superseded<HeartbeatResponse>();
+                    if (code && matches_local_session(license_key, request.fingerprint, true)) {
+                        revoked = is_revocation_error(response);
+                        if (revoked) {
+                            clear_session();
+                        } else if (is_authoritative_denial_code(*code)) {
+                            record_authoritative_denial(license_key, request.fingerprint, *code,
+                                                        err.error_message());
+                        }
+                    }
+                }
+                if (revoked)
+                    event_bus_.emit(events::LICENSE_REVOKED,
+                                    std::map<std::string, std::string>{{"code", *code}});
                 event_bus_.emit(events::HEARTBEAT_ERROR,
                                 std::map<std::string, std::string>{{"error", err.error_message()}});
                 return err;
             }
             event_bus_.emit(events::HEARTBEAT_ERROR,
                             std::map<std::string, std::string>{{"error", response.error_message}});
-            return Result<HeartbeatResponse>::error(ErrorCode::NetworkError,
+            return Result<HeartbeatResponse>::error(response.transport_error,
                                                     response.error_message);
         }
 
@@ -784,6 +958,8 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                 !json::parse_timestamp(result.received_at).has_value()) {
                 throw std::invalid_argument("Heartbeat response has an invalid schema");
             }
+            if (session != generation())
+                return superseded<HeartbeatResponse>();
             event_bus_.emit(events::HEARTBEAT_SUCCESS, result);
             return Result<HeartbeatResponse>::ok(std::move(result));
         } catch (const std::exception& e) {
@@ -794,17 +970,66 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
 
     void heartbeat_async(const std::string& license_key, HeartbeatCallback callback,
                          const std::string& device_id) {
-        launch_async([license_key, callback = std::move(callback), device_id](Impl& self) mutable {
-            auto result = self.heartbeat(license_key, device_id);
+        launch_async([license_key, callback = std::move(callback), device_id,
+                      session = generation()](Impl& self) mutable {
+            auto result = self.heartbeat(license_key, device_id, session);
             if (callback)
                 callback(std::move(result));
         });
     }
 
+    // Different plug-in hosts can use the same per-user cache. Observe the
+    // slot before sending, then recheck it under the short file commit lock.
+    // A standalone checkout may legitimately start without a resume identity.
+    struct RefreshSnapshot {
+        SharedSession session;
+        std::string previous_proof;
+    };
+
+    RefreshSnapshot observe_refresh(const std::string& fingerprint, bool machine) const {
+        RefreshSnapshot observed;
+        if (!files_ || !constant_time_equal(fingerprint, device_id_))
+            return observed;
+        observed.session = observe_session();
+        if (machine) {
+            if (const auto file = files_->get_machine_file())
+                observed.previous_proof = file->certificate;
+        } else {
+            if (const auto token = files_->get_offline_token())
+                observed.previous_proof = token->signature.value;
+        }
+        return observed;
+    }
+
+    bool refresh_identity_matches(const RefreshSnapshot& observed, const std::string& key) const {
+        const auto& original = observed.session;
+        return session_unchanged(original, key) &&
+               (original.license_key.empty() || constant_time_equal(original.license_key, key)) &&
+               (original.device.empty() || constant_time_equal(original.device, device_id_));
+    }
+
+    // Only verified issuance time determines order. A newer policy may
+    // shorten lifetime or remove grace. If another writer changed the slot
+    // in the same signed second, keep its commit and allow a fresh retry.
+    static bool can_replace_grant(const RefreshSnapshot& observed, const std::string& current,
+                                  const std::string& incoming, int64_t prior, int64_t next) {
+        return next > prior || (next == prior &&
+                                (current == observed.previous_proof || current == incoming));
+    }
+
+    template <class T> static Result<T> superseded_refresh() {
+        return Result<T>::error(ErrorCode::ValidationFailed,
+                                "Shared offline state changed during checkout. Restore the current "
+                                "session before retrying");
+    }
+
     // ========== Offline Tokens ==========
 
     Result<OfflineToken> generate_offline_token(const std::string& license_key,
-                                                const std::string& device_id_param, int ttl_days) {
+                                                const std::string& device_id_param, int ttl_days,
+                                                std::uint64_t session) {
+        if (session != generation())
+            return superseded<OfflineToken>();
         if (ttl_days < 0 || ttl_days > 36500) {
             return Result<OfflineToken>::error(ErrorCode::InvalidParameter,
                                                "Offline token TTL is invalid");
@@ -815,6 +1040,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         }
 
         // Make HTTP call without holding mutex
+        const auto observed = observe_refresh(request.fingerprint, false);
         auto body = json::build_offline_token_request(request.fingerprint, ttl_days);
         body["license_key"] = license_key;
         auto response = send_post("/products/" + encode_url_component(request.product_slug) +
@@ -825,7 +1051,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
             if (response.error_message.empty()) {
                 return handle_error_response<OfflineToken>(response);
             }
-            return Result<OfflineToken>::error(ErrorCode::NetworkError, response.error_message);
+            return Result<OfflineToken>::error(response.transport_error, response.error_message);
         }
 
         // Parse response
@@ -857,9 +1083,41 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                                          : verification.error_message());
             }
 
-            if (constant_time_equal(request.fingerprint, device_id_) &&
-                may_store_offline_artifact()) {
-                storage_->set_offline_token(offline);
+            if (constant_time_equal(request.fingerprint, device_id_)) {
+                std::lock_guard<std::mutex> commit(session_commit_mutex_);
+                if (session != generation())
+                    return superseded<OfflineToken>();
+                if (!may_store_offline_artifact())
+                    return Result<OfflineToken>::error(ErrorCode::FileError,
+                                                       "Offline token could not be saved");
+                bool superseded_by_peer = false;
+                const auto current = [&] {
+                    superseded_by_peer = !refresh_identity_matches(observed, license_key);
+                    if (superseded_by_peer)
+                        return false;
+                    const auto prior = files_->get_offline_token();
+                    if (!prior) {
+                        superseded_by_peer = !observed.previous_proof.empty();
+                    } else {
+                        const auto checked = crypto::verify_offline_token_signature(*prior, public_key);
+                        const bool comparable = checked.is_ok() && checked.value() &&
+                            prior->token.license_key == license_key &&
+                            prior->token.product_slug == request.product_slug &&
+                            prior->token.fingerprint == offline.token.fingerprint;
+                        superseded_by_peer = comparable
+                            ? !can_replace_grant(observed, prior->signature.value, offline.signature.value,
+                                                 prior->token.iat, offline.token.iat)
+                            : prior->signature.value != observed.previous_proof;
+                    }
+                    return !superseded_by_peer;
+                };
+                const auto saved = files_ ? files_->set_offline_token_if(offline, current)
+                                          : storage_->set_offline_token(offline);
+                if (superseded_by_peer)
+                    return superseded_refresh<OfflineToken>();
+                if (!saved)
+                    return Result<OfflineToken>::error(ErrorCode::FileError,
+                                                       "Verified offline token could not be saved");
             }
 
             event_bus_.emit(events::OFFLINE_TOKEN_READY, offline);
@@ -872,7 +1130,15 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
     }
 
     Result<MachineFile> checkout_machine_file(const std::string& license_key,
-                                              const std::string& device_id_param, int ttl_days) {
+                                              const std::string& device_id_param, int ttl_days,
+                                              std::uint64_t session,
+                                              std::optional<int> grace_days = std::nullopt) {
+        if (grace_days && (*grace_days < 0 || *grace_days > 30)) {
+            return Result<MachineFile>::error(ErrorCode::InvalidParameter,
+                                              "Machine-file grace must be between 0 and 30 days");
+        }
+        if (session != generation())
+            return superseded<MachineFile>();
         if (ttl_days < 0 || ttl_days > 36500) {
             return Result<MachineFile>::error(ErrorCode::InvalidParameter,
                                               "Machine-file TTL is invalid");
@@ -886,10 +1152,15 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         event_bus_.emit(events::MACHINE_FILE_FETCHING,
                         std::map<std::string, std::string>{{"licenseKey", license_key},
                                                            {"fingerprint", request.fingerprint}});
+        if (session != generation())
+            return superseded<MachineFile>();
 
+        const auto observed = observe_refresh(request.fingerprint, true);
         const auto fingerprint_components = local_fingerprint_components_for(request.fingerprint);
         auto body =
             json::build_machine_file_request(request.fingerprint, ttl_days, fingerprint_components);
+        if (grace_days.has_value())
+            body["grace_period"] = *grace_days;
         body["license_key"] = license_key;
         auto response = send_post("/products/" + encode_url_component(request.product_slug) +
                                       "/licenses/machine-file",
@@ -910,7 +1181,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                             std::map<std::string, std::string>{{"licenseKey", license_key},
                                                                {"fingerprint", request.fingerprint},
                                                                {"error", response.error_message}});
-            return Result<MachineFile>::error(ErrorCode::NetworkError, response.error_message);
+            return Result<MachineFile>::error(response.transport_error, response.error_message);
         }
 
         try {
@@ -948,17 +1219,46 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                 return Result<MachineFile>::error(verification.error_code(),
                                                   verification.error_message());
             }
-            if (constant_time_equal(request.fingerprint, device_id_) &&
-                !may_store_offline_artifact()) {
-                return Result<MachineFile>::error(
-                    ErrorCode::FileError,
-                    "Machine file not saved: an authoritative denial is in force and could "
-                    "not be persisted");
-            }
-            if (constant_time_equal(request.fingerprint, device_id_) &&
-                !storage_->set_machine_file(machine_file)) {
-                return Result<MachineFile>::error(ErrorCode::FileError,
-                                                  "Verified machine file could not be saved");
+            if (constant_time_equal(request.fingerprint, device_id_)) {
+                std::lock_guard<std::mutex> commit(session_commit_mutex_);
+                if (session != generation())
+                    return superseded<MachineFile>();
+                if (!may_store_offline_artifact()) {
+                    return Result<MachineFile>::error(
+                        ErrorCode::FileError,
+                        "Machine file not saved: an authoritative denial is in force and could "
+                        "not be persisted");
+                }
+                bool superseded_by_peer = false;
+                const auto current = [&] {
+                    superseded_by_peer = !refresh_identity_matches(observed, license_key);
+                    if (superseded_by_peer)
+                        return false;
+                    const auto prior = files_->get_machine_file();
+                    if (!prior) {
+                        superseded_by_peer = !observed.previous_proof.empty();
+                    } else {
+                        const auto checked = crypto::verify_machine_file(*prior, license_key,
+                                                                         request.fingerprint, public_key);
+                        const bool comparable = checked.is_ok() &&
+                            checked.value().product_slug == request.product_slug;
+                        // Recover an unchanged damaged cache. A concurrent
+                        // change we cannot verify requires a new checkout.
+                        superseded_by_peer = comparable
+                            ? !can_replace_grant(observed, prior->certificate, machine_file.certificate,
+                                                 checked.value().iat, verification.value().iat)
+                            : prior->certificate != observed.previous_proof;
+                    }
+                    return !superseded_by_peer;
+                };
+                const auto saved = files_ ? files_->set_machine_file_if(machine_file, current)
+                                          : storage_->set_machine_file(machine_file);
+                if (superseded_by_peer)
+                    return superseded_refresh<MachineFile>();
+                if (!saved) {
+                    return Result<MachineFile>::error(ErrorCode::FileError,
+                                                      "Verified machine file could not be saved");
+                }
             }
 
             // Offline restarts can only use an application-pinned key (#29). Say so
@@ -971,8 +1271,15 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                                     {"message", unresolved_signing_key_message(key_id, "")}});
             }
 
+            // Any synchronous handler may have reset or replaced this session.
+            if (session != generation())
+                return superseded<MachineFile>();
             event_bus_.emit(events::MACHINE_FILE_FETCHED, machine_file);
+            if (session != generation())
+                return superseded<MachineFile>();
             event_bus_.emit(events::MACHINE_FILE_READY, machine_file);
+            if (session != generation())
+                return superseded<MachineFile>();
             return Result<MachineFile>::ok(std::move(machine_file));
         } catch (const std::exception& e) {
             event_bus_.emit(events::MACHINE_FILE_FETCH_ERROR,
@@ -1126,7 +1433,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
             if (response.error_message.empty()) {
                 return handle_error_response<std::string>(response);
             }
-            return Result<std::string>::error(ErrorCode::NetworkError, response.error_message);
+            return Result<std::string>::error(response.transport_error, response.error_message);
         }
 
         // Parse response
@@ -1167,22 +1474,34 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
             return;
 
         std::string license_key;
+        std::uint64_t session;
         {
+            std::lock_guard<std::mutex> commit(session_commit_mutex_);
             std::lock_guard<std::mutex> lock(mutex_);
             if (!cached_license_)
                 return;
+            session = generation();
             license_key = cached_license_->key();
         }
-        launch_async([license_key](Impl& self) {
-            self.sync_offline_assets_impl(license_key, self.device_id_);
+        launch_async([license_key, session](Impl& self) {
+            self.sync_offline_assets_impl(license_key, self.device_id_, session);
         });
     }
 
     // ========== Session Restore ==========
 
-    RestoreResult restore_license() {
-        // Step 1: Load cached license from storage
-        auto cached = storage_->get_license();
+    RestoreResult restore_license(std::uint64_t session) {
+        const auto interrupted = []() {
+            RestoreResult result;
+            result.message = "The license session changed during restore";
+            return result;
+        };
+        // Take an identity and its session together before any callbacks or HTTP.
+        std::unique_lock<std::mutex> commit(session_commit_mutex_);
+        if (session != generation())
+            return interrupted();
+        const auto cached = storage_->get_license();
+        commit.unlock();
         if (!cached || cached->license_key.empty()) {
             RestoreResult result;
             result.success = false;
@@ -1197,22 +1516,32 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         // Step 2: Check connectivity
         auto health_result = health();
         bool is_network_available = health_result.is_ok() && health_result.value();
+        if (session != generation())
+            return interrupted();
 
         if (is_network_available) {
             // Step 3a: Online - validate with server
-            auto validation_result = validate(license_key, device_id);
+            auto validation_result = validate(license_key, device_id, session);
 
             RestoreResult result;
             if (validation_result.is_ok() && validation_result.value().valid) {
+                if (session != generation())
+                    return interrupted();
                 result.success = true;
-                result.status = ClientStatus::Active;
                 result.license = validation_result.value().license;
+                if (validation_result.value().offline) {
+                    result.status = ClientStatus::OfflineValid;
+                    result.message = "License restored from offline cache";
+                    remember_offline_session(license_key, session);
+                    return result;
+                }
+                result.status = ClientStatus::Active;
                 result.message = "License restored and validated online";
 
                 // Start timers for ongoing license management
-                start_auto_validation(license_key);
-                start_heartbeat(license_key);
-                start_offline_refresh(license_key);
+                start_auto_validation(license_key, session);
+                start_heartbeat(license_key, session);
+                start_offline_refresh(license_key, session);
             } else {
                 result.success = false;
                 result.status = ClientStatus::Invalid;
@@ -1222,7 +1551,11 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
             return result;
         } else {
             // Step 3b: Offline - verify cached offline token
-            auto offline_result = verify_cached_offline();
+            int64_t valid_until = 0;
+            auto offline_result = verify_cached_offline(license_key, valid_until);
+            commit.lock();
+            if (session != generation())
+                return interrupted();
             if (offline_result.is_ok() && offline_result.value().valid) {
                 // Commit under the lock the denial latch is set with, so a
                 // denial recorded after verification is never overwritten.
@@ -1234,6 +1567,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                     } else {
                         cached_license_ = offline_result.value().license;
                         cached_validation_ = offline_result.value();
+                        offline_authority_until_ = valid_until;
                     }
                 }
                 if (late_denial.has_value()) {
@@ -1242,22 +1576,13 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                 }
             }
 
+            commit.unlock();
             RestoreResult result;
             if (offline_result.is_ok() && offline_result.value().valid) {
                 result.success = true;
                 result.status = ClientStatus::OfflineValid;
                 result.license = offline_result.value().license;
                 result.message = "License restored from offline cache";
-
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    current_auto_license_key_ = license_key;
-                    current_heartbeat_license_key_ = license_key;
-                    offline_refresh_license_key_ = license_key;
-                }
-
-                // Start network recheck to detect when we come back online
-                start_network_recheck();
             } else {
                 result.success = false;
                 // Use OfflineInvalid (not Invalid) for offline failures (matches Swift SDK)
@@ -1269,24 +1594,28 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                                    ? std::string{}
                                    : " (" + offline_result.value().message + ")")
                         : offline_result.error_message();
-
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    current_auto_license_key_ = license_key;
-                    current_heartbeat_license_key_ = license_key;
-                    offline_refresh_license_key_ = license_key;
-                }
-
-                // Start network recheck to detect when we come back online
-                start_network_recheck();
             }
+            remember_offline_session(license_key, session);
             return result;
         }
     }
 
+    void remember_offline_session(const std::string& license_key, std::uint64_t session) {
+        {
+            std::lock_guard<std::mutex> commit(session_commit_mutex_);
+            if (session != generation())
+                return;
+            std::lock_guard<std::mutex> lock(mutex_);
+            current_auto_license_key_ = license_key;
+            current_heartbeat_license_key_ = license_key;
+            offline_refresh_license_key_ = license_key;
+        }
+        start_network_recheck(session);
+    }
+
     void restore_license_async(RestoreCallback callback) {
-        launch_async([callback = std::move(callback)](Impl& self) mutable {
-            auto result = self.restore_license();
+        launch_async([callback = std::move(callback), session = generation()](Impl& self) mutable {
+            auto result = self.restore_license(session);
             if (callback)
                 callback(std::move(result));
         });
@@ -1294,7 +1623,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
 
     // ========== Auto-Validation ==========
 
-    void start_auto_validation(const std::string& license_key) {
+    void start_auto_validation(const std::string& license_key, std::uint64_t expected) {
         if (shutdown_started_.load())
             return;
         if (auto_validation_worker_owner == this) {
@@ -1305,6 +1634,9 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         std::thread retired_worker;
         std::uint64_t operation = 0;
         {
+            std::lock_guard<std::mutex> commit(session_commit_mutex_);
+            if (expected != generation())
+                return;
             std::lock_guard<std::mutex> lifecycle_lock(auto_validate_lifecycle_mutex_);
             operation = ++auto_validate_operation_;
             auto signal = std::atomic_load(&auto_validate_signal_);
@@ -1318,8 +1650,10 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         if (retired_worker.joinable())
             retired_worker.join();
 
+        std::lock_guard<std::mutex> commit(session_commit_mutex_);
         std::lock_guard<std::mutex> lifecycle_lock(auto_validate_lifecycle_mutex_);
-        if (shutdown_started_.load() || operation != auto_validate_operation_ ||
+        if (expected != generation() || shutdown_started_.load() ||
+            operation != auto_validate_operation_ ||
             !valid_timer_interval(config_.auto_validate_interval) ||
             config_.auto_validate_interval == 0.0 || !is_safe_text(license_key, 512)) {
             return;
@@ -1355,12 +1689,13 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                         lock, std::chrono::duration<double>(self->config_.auto_validate_interval),
                         [signal]() { return !signal->running; });
 
+                    const auto session = self->generation();
                     if (!signal->running)
                         break;
                     lock.unlock();
 
                     // Perform validation
-                    auto result = self->validate(license_key, "");
+                    auto result = self->validate(license_key, "", session);
 
                     // Event handlers invoked by validate may stop the worker or
                     // destroy the public Client. Do not perform another request
@@ -1379,7 +1714,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                     }
 
                     // Piggyback heartbeat (fire-and-forget, ignore errors)
-                    (void)self->heartbeat(license_key, "");
+                    (void)self->heartbeat(license_key, "", session);
 
                     // Announce next scheduled run (matches Swift SDK)
                     if (signal->running) {
@@ -1453,7 +1788,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
 
     // ========== Heartbeat Timer ==========
 
-    void start_heartbeat(const std::string& license_key) {
+    void start_heartbeat(const std::string& license_key, std::uint64_t expected) {
         if (shutdown_started_.load())
             return;
         if (heartbeat_worker_owner == this) {
@@ -1464,6 +1799,9 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         std::thread retired_worker;
         std::uint64_t operation = 0;
         {
+            std::lock_guard<std::mutex> commit(session_commit_mutex_);
+            if (expected != generation())
+                return;
             std::lock_guard<std::mutex> lifecycle_lock(heartbeat_lifecycle_mutex_);
             operation = ++heartbeat_operation_;
             auto signal = std::atomic_load(&heartbeat_signal_);
@@ -1476,8 +1814,10 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         if (retired_worker.joinable())
             retired_worker.join();
 
+        std::lock_guard<std::mutex> commit(session_commit_mutex_);
         std::lock_guard<std::mutex> lifecycle_lock(heartbeat_lifecycle_mutex_);
-        if (shutdown_started_.load() || operation != heartbeat_operation_ ||
+        if (expected != generation() || shutdown_started_.load() ||
+            operation != heartbeat_operation_ ||
             config_.heartbeat_interval <= 0 ||
             static_cast<double>(config_.heartbeat_interval) > MAX_TIMER_INTERVAL_SECONDS ||
             !is_safe_text(license_key, 512)) {
@@ -1501,12 +1841,13 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                                         std::chrono::seconds(self->config_.heartbeat_interval),
                                         [signal]() { return !signal->running; });
 
+                    const auto session = self->generation();
                     if (!signal->running)
                         break;
                     lock.unlock();
 
                     // Send heartbeat (fire-and-forget)
-                    (void)self->heartbeat(license_key, "");
+                    (void)self->heartbeat(license_key, "", session);
                 }
             });
         } catch (...) {
@@ -1555,10 +1896,32 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
 
     // ========== Status & State ==========
 
+    // Called with mutex_ held. Signed offline authority can end before
+    // the underlying license, even when the process remains asleep until then.
+    bool cached_grant_current_locked() const {
+        if (!cached_validation_ || !cached_validation_->valid || !cached_license_ ||
+            !cached_license_->is_valid()) {
+            return false;
+        }
+        if (!cached_validation_->offline)
+            return true;
+        const auto now = std::chrono::system_clock::now().time_since_epoch();
+        return std::chrono::duration_cast<std::chrono::seconds>(now).count() <
+               offline_authority_until_;
+    }
+
     ValidationResult get_status() const {
         std::lock_guard<std::mutex> lock(mutex_);
 
         if (cached_validation_) {
+            if (cached_validation_->valid && !cached_grant_current_locked()) {
+                ValidationResult expired;
+                expired.valid = false;
+                expired.offline = cached_validation_->offline;
+                expired.code = expired.offline ? "offline_expired" : "license_expired";
+                expired.message = "Cached authorization has expired";
+                return expired;
+            }
             return *cached_validation_;
         }
 
@@ -1570,7 +1933,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
 
     std::optional<License> current_license() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return cached_license_;
+        return cached_grant_current_locked() ? cached_license_ : std::nullopt;
     }
 
     EntitlementStatus check_entitlement(const std::string& entitlement_key) const {
@@ -1583,8 +1946,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
             status.reason = "no_license";
             return status;
         }
-        if (!cached_validation_.has_value() || !cached_validation_->valid ||
-            !cached_license_->is_valid()) {
+        if (!cached_grant_current_locked()) {
             status.active = false;
             status.reason = "license_inactive";
             return status;
@@ -1624,11 +1986,11 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
 
         if (cached_validation_->offline) {
             // Differentiate between offline valid and offline invalid (matches Swift SDK)
-            return cached_validation_->valid ? ClientStatus::OfflineValid
-                                             : ClientStatus::OfflineInvalid;
+            return cached_grant_current_locked() ? ClientStatus::OfflineValid
+                                                 : ClientStatus::OfflineInvalid;
         }
 
-        if (cached_validation_->valid) {
+        if (cached_grant_current_locked()) {
             return ClientStatus::Active;
         }
 
@@ -1687,7 +2049,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
             if (response.error_message.empty()) {
                 return handle_error_response<Release>(response);
             }
-            return Result<Release>::error(ErrorCode::NetworkError, response.error_message);
+            return Result<Release>::error(response.transport_error, response.error_message);
         }
 
         // Parse response
@@ -1752,7 +2114,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
             if (response.error_message.empty()) {
                 return handle_error_response<std::vector<Release>>(response);
             }
-            return Result<std::vector<Release>>::error(ErrorCode::NetworkError,
+            return Result<std::vector<Release>>::error(response.transport_error,
                                                        response.error_message);
         }
 
@@ -1820,7 +2182,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
             if (response.error_message.empty()) {
                 return handle_error_response<DownloadToken>(response);
             }
-            return Result<DownloadToken>::error(ErrorCode::NetworkError, response.error_message);
+            return Result<DownloadToken>::error(response.transport_error, response.error_message);
         }
 
         // Parse response
@@ -1843,6 +2205,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
     }
 
     Result<bool> health() {
+        const auto session = generation();
         bool was_online = is_online_;
 
         // Make HTTP call without holding mutex
@@ -1870,7 +2233,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
             if (response.error_message.empty()) {
                 result = handle_error_response<bool>(response);
             } else {
-                result = Result<bool>::error(ErrorCode::NetworkError, response.error_message);
+                result = Result<bool>::error(response.transport_error, response.error_message);
             }
         } else {
             {
@@ -1885,7 +2248,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
 
         // Start network recheck timer outside the lock to avoid deadlock
         if (should_start_recheck) {
-            start_network_recheck();
+            start_network_recheck(session);
         }
 
         return result;
@@ -1896,12 +2259,16 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         stop_auto_validation();
         stop_network_recheck();
         stop_offline_refresh();
-        storage_->clear_all();
         {
+            std::lock_guard<std::mutex> commit(session_commit_mutex_);
+            retire_session_workers();
+            ++session_generation_;
+            storage_->clear_all();
             std::lock_guard<std::mutex> lock(mutex_);
             cached_license_.reset();
             cached_validation_.reset();
             denial_latch_.reset();
+            superseded_denial_.reset();
             denial_persisted_ = false;
             current_activation_.reset();
             current_auto_license_key_.clear();
@@ -1922,6 +2289,20 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
     http::Response send_post(const std::string& path, nlohmann::json body, bool retryable = false) {
         http::Response response;
         try {
+            if (!config_.software_version.empty() &&
+                (path.find("/licenses/activate") != std::string::npos ||
+                 path.find("/licenses/validate") != std::string::npos ||
+                 path.find("/licenses/heartbeat") != std::string::npos ||
+                 path.find("/licenses/machine-file") != std::string::npos ||
+                 path.find("/licenses/offline-token") != std::string::npos)) {
+                if (!is_safe_text(config_.software_version, 64) ||
+                    config_.software_version.find(' ') != std::string::npos) {
+                    response.transport_error = ErrorCode::InvalidParameter;
+                    response.error_message = "Software version must be 1–64 visible ASCII characters";
+                    return response;
+                }
+                body["software_version"] = config_.software_version;
+            }
             if (config_.telemetry_enabled) {
                 body["telemetry"] =
                     telemetry::collect(VERSION, config_.app_version, config_.app_build);
@@ -1941,11 +2322,18 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         }
     }
 
-    template <typename T> Result<T> handle_error_response(const http::Response& response) {
+    template <typename T>
+    Result<T> handle_error_response(const http::Response& response,
+                                    std::optional<std::string>* api_error_code = nullptr) {
         // Try to parse error response
         try {
             auto j = json::parse_strict(response.body);
             auto api_error = json::parse_error_response(j);
+
+            // Activation uses only the nested error object. Never attribute a code from a
+            // competing errors array to this request, even if the legacy parser accepts it.
+            if (api_error_code && !j.contains("errors") && is_valid_api_error_code(api_error.code))
+                *api_error_code = api_error.code;
 
             ErrorCode code = ErrorCode::Unknown;
             if (!api_error.code.empty()) {
@@ -1974,13 +2362,32 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         // Only transport failures are eligible. A received HTTP response is
         // authoritative, including 408 and 5xx, and must never be masked by a
         // stale local grant.
-        return offline_policy_is_enabled() && !response.success && response.status_code == 0;
+        return offline_policy_is_enabled() && !response.success && response.status_code == 0 &&
+               response.transport_error == ErrorCode::NetworkError;
+    }
+
+    bool matches_local_session(const std::string& key, const std::string& fingerprint,
+                               bool require_session = false) const {
+        if (!constant_time_equal(fingerprint, device_id_))
+            return false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (cached_license_)
+                return constant_time_equal(cached_license_->key(), key);
+        }
+        auto stored = storage_->get_license();
+        if (!stored)
+            return !require_session;
+        return constant_time_equal(stored->license_key, key) &&
+               (stored->device_id.empty() || constant_time_equal(stored->device_id, fingerprint));
     }
 
     // Check if the validation result code indicates license revocation
     bool is_revocation_code(const std::string& code) const {
         // Match the API's revocation-related codes
-        return code == "revoked" || code == "suspended";
+        const auto lowered = lowercase_ascii(code);
+        return lowered == "revoked" || lowered == "suspended" || lowered == "license_revoked" ||
+               lowered == "license_suspended";
     }
 
     // Server verdicts that the license does not cover this use. They are not
@@ -1998,7 +2405,30 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         const auto lowered = lowercase_ascii(code);
         return lowered == "version_not_entitled" || lowered == "not_entitled" ||
                lowered == "product_mismatch" || lowered == "floating_not_implemented" ||
-               lowered == "named_user_not_implemented";
+               lowered == "named_user_not_implemented" || lowered == "device_not_activated" ||
+               lowered == "activation_not_found" || lowered == "seat_limit_exceeded" ||
+               lowered == "license_not_found" || lowered == "license_expired" ||
+               lowered == "expired" || lowered == "not_active" || lowered == "license_not_active" ||
+               lowered == "not_started" || lowered == "license_not_started";
+    }
+
+    // Only the deactivation endpoint uses this idempotency rule. Tenant,
+    // product, license and route misses may also be HTTP 404 not_found.
+    static bool is_missing_activation_response(const http::Response& response) {
+        if (response.status_code != 404 || !response.error_message.empty())
+            return false;
+        try {
+            const auto body = json::parse_strict(response.body);
+            if (!body.is_object() || !body.contains("error") || !body["error"].is_object() ||
+                body.contains("errors") || body.contains("code") || body.contains("message"))
+                return false;
+            const auto& error = body["error"];
+            const auto code = error.value("code", std::string{});
+            return code == "activation_not_found" ||
+                   (code == "not_found" && error.value("message", std::string{}) == "Activation not found.");
+        } catch (const std::exception&) {
+            return false;
+        }
     }
 
     static std::optional<std::string> error_response_code(const http::Response& response) {
@@ -2017,6 +2447,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                                                  const std::string& fingerprint,
                                                  const std::string& code,
                                                  const std::string& message) {
+        ++session_generation_;
         ValidationResult denial;
         denial.valid = false;
         denial.offline = false;
@@ -2029,6 +2460,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
             cached_validation_ = denial;
             cached_license_.reset();
             denial_latch_ = denial;
+            superseded_denial_.reset();
             denial_persisted_ = false;
         }
         auto stored = storage_->get_license();
@@ -2064,6 +2496,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
     void clear_denial_latch() {
         std::lock_guard<std::mutex> lock(mutex_);
         denial_latch_.reset();
+        superseded_denial_.reset();
         denial_persisted_ = false;
     }
 
@@ -2096,54 +2529,54 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         auto stored = storage_->get_license();
         if (stored.has_value() && stored->validation.has_value() && !stored->validation->valid &&
             is_authoritative_denial_code(stored->validation->code)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (denial_latch_)
+                return denial_latch_;
+            if (superseded_denial_ && superseded_denial_->matches(*stored))
+                return std::nullopt;
             return stored->validation;
         }
         return std::nullopt;
     }
 
-    // Check if the HTTP error indicates license revocation (for non-validate endpoints)
-    // 422 = unprocessable_entity (license errors like revoked, expired, suspended)
-    // But NOT 401 (unauthorized), 404 (not found), 429 (rate limit)
     bool is_revocation_error(const http::Response& response) const {
-        // 422 with revocation codes in the body indicates revocation
-        if (response.status_code == 422) {
-            try {
-                auto j = json::parse_strict(response.body);
-                if (j.contains("error") && j["error"].contains("code")) {
-                    std::string code = j["error"]["code"].get<std::string>();
-                    return is_revocation_code(code);
-                }
-            } catch (...) {
-                // If we can't parse, assume not revocation
-            }
-        }
-        return false;
+        // Never erase a local grant for a generic auth, rate-limit or server error.
+        if (response.status_code != 422 && response.status_code != 404 &&
+            response.status_code != 410)
+            return false;
+        auto code = error_response_code(response);
+        return code && is_revocation_code(*code);
     }
 
-    // Purge all cached data when license is revoked
-    void purge_cache_on_revocation() {
+    // Called with session_commit_mutex_ after deactivation or revocation.
+    void clear_session() {
+        retire_session_workers();
+        ++session_generation_;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             cached_license_.reset();
             cached_validation_.reset();
             denial_latch_.reset();
+            superseded_denial_.reset();
             denial_persisted_ = false;
             current_activation_.reset();
-            current_auto_license_key_.clear();
-            current_heartbeat_license_key_.clear();
-            offline_refresh_license_key_.clear();
         }
         storage_->clear_license();
         storage_->clear_offline_token();
         storage_->clear_machine_file();
+    }
 
-        // Stop all timers - no point continuing without a valid license
-        // Note: These are called without lock, so they must be thread-safe
-        // The atomic booleans and condition variables handle this
+    // Signal only. A worker can retire its own session while a request is running.
+    void retire_session_workers() {
         stop_auto_validation_unlocked();
         stop_heartbeat_unlocked();
         stop_network_recheck_unlocked();
         stop_offline_refresh_unlocked();
+        std::lock_guard<std::mutex> lock(mutex_);
+        current_auto_license_key_.clear();
+        current_heartbeat_license_key_.clear();
+        offline_refresh_license_key_.clear();
+        current_activation_.reset();
     }
 
     // Unlocked versions of stop methods for use during revocation
@@ -2193,7 +2626,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
     }
 
     // Constant-time string comparison (matches Swift SDK)
-    bool constant_time_equal(const std::string& a, const std::string& b) const {
+    static bool constant_time_equal(const std::string& a, const std::string& b) {
         if (a.size() != b.size()) {
             return false;
         }
@@ -2410,7 +2843,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                        std::nullopt, 0, std::nullopt, expires_at, {}, {}, {});
     }
 
-    Result<ValidationResult> verify_cached_machine_file() {
+    Result<ValidationResult> verify_cached_machine_file(int64_t& valid_until) {
         if (!offline_policy_is_valid()) {
             ValidationResult result;
             result.valid = false;
@@ -2492,7 +2925,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         }
 
         if (now_unix >= payload.iat &&
-            now_unix - payload.iat > static_cast<int64_t>(config_.max_offline_days) * 86400) {
+            now_unix - payload.iat >= static_cast<int64_t>(config_.max_offline_days) * 86400) {
             result.valid = false;
             result.code = "grace_period_expired";
             return Result<ValidationResult>::ok(std::move(result));
@@ -2501,14 +2934,19 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         update_last_seen(now_unix);
 
         result.valid = true;
+        valid_until = std::min(payload.exp + payload.grace_period,
+                               payload.iat + static_cast<int64_t>(config_.max_offline_days) * 86400);
+        if (payload.license_expires_at)
+            valid_until = std::min(valid_until, *payload.license_expires_at);
         result.license = payload.license.has_value()
                              ? *payload.license
                              : fallback_license_for_machine_payload(payload, cached_license);
+        result.offline_valid_until = valid_until;
 
         return Result<ValidationResult>::ok(std::move(result));
     }
 
-    Result<ValidationResult> verify_cached_offline_token() {
+    Result<ValidationResult> verify_cached_offline_token(int64_t& valid_until) {
         if (!offline_policy_is_valid()) {
             ValidationResult result;
             result.valid = false;
@@ -2607,7 +3045,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         }
 
         if (now_unix >= cached_offline->token.iat &&
-            now_unix - cached_offline->token.iat >
+            now_unix - cached_offline->token.iat >=
                 static_cast<int64_t>(config_.max_offline_days) * 86400) {
             result.valid = false;
             result.code = "grace_period_expired";
@@ -2625,6 +3063,11 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         result.valid = true;
         result.code = "";
 
+        valid_until = std::min(cached_offline->token.exp, cached_offline->token.iat +
+                               static_cast<int64_t>(config_.max_offline_days) * 86400);
+        if (cached_offline->token.license_expires_at)
+            valid_until = std::min(valid_until, *cached_offline->token.license_expires_at);
+
         std::vector<Entitlement> entitlements = cached_offline->token.entitlements;
 
         std::optional<Timestamp> license_expires;
@@ -2640,15 +3083,24 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
             cached_offline->token.seat_limit, 0, std::nullopt, license_expires, entitlements,
             cached_offline->token.metadata,
             Product{cached_offline->token.product_slug, cached_offline->token.product_slug});
+        result.offline_valid_until = valid_until;
 
         return Result<ValidationResult>::ok(result);
     }
 
-    Result<ValidationResult> verify_cached_offline() {
+    Result<ValidationResult> verify_cached_offline(const std::string& key, int64_t& valid_until) {
         if (auto denial = recorded_authoritative_denial()) {
             return Result<ValidationResult>::ok(denied_offline_result(*denial));
         }
-        auto result = verify_cached_offline_artifacts();
+        auto result = verify_cached_offline_artifacts(valid_until);
+        if (result.is_ok() && result.value().valid &&
+            !constant_time_equal(result.value().license.key(), key)) {
+            ValidationResult mismatch;
+            mismatch.valid = false;
+            mismatch.offline = true;
+            mismatch.code = "license_mismatch";
+            return Result<ValidationResult>::ok(std::move(mismatch));
+        }
         // Verification emits events synchronously and may run concurrently
         // with validate(): a denial recorded meanwhile wins over its result.
         if (result.is_ok() && result.value().valid) {
@@ -2659,13 +3111,13 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         return result;
     }
 
-    Result<ValidationResult> verify_cached_offline_artifacts() {
-        auto machine_result = verify_cached_machine_file();
+    Result<ValidationResult> verify_cached_offline_artifacts(int64_t& valid_until) {
+        auto machine_result = verify_cached_machine_file(valid_until);
         if (machine_result.is_ok() && machine_result.value().valid) {
             return machine_result;
         }
 
-        auto offline_token_result = verify_cached_offline_token();
+        auto offline_token_result = verify_cached_offline_token(valid_until);
         if (offline_token_result.is_ok() && offline_token_result.value().valid) {
             return offline_token_result;
         }
@@ -2677,12 +3129,15 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         return offline_token_result;
     }
 
-    void sync_offline_assets_impl(const std::string& license_key, const std::string& device_id) {
-        if (!offline_policy_is_enabled() || license_key.empty()) {
+    void sync_offline_assets_impl(const std::string& license_key, const std::string& device_id,
+                                  std::uint64_t session) {
+        if (!offline_policy_is_enabled() || license_key.empty() || session != generation()) {
             return;
         }
 
-        auto machine_file_result = checkout_machine_file(license_key, device_id, 30);
+        // Automatic refresh leaves TTL and grace to the product. A positive
+        // TTL would override the plan default up to the plan's maximum.
+        auto machine_file_result = checkout_machine_file(license_key, device_id, 0, session);
         if (machine_file_result.is_ok()) {
             auto verify_result = verify_machine_file(machine_file_result.value(), "", "", "");
             if (verify_result.is_ok() && verify_result.value().valid) {
@@ -2690,7 +3145,8 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
             }
         }
 
-        if (!config_.enable_legacy_offline_tokens) {
+        if (!config_.enable_legacy_offline_tokens || session != generation() ||
+            machine_file_result.error_code() == ErrorCode::ValidationFailed) {
             return;
         }
 
@@ -2698,7 +3154,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                         std::map<std::string, std::string>{{"licenseKey", license_key}});
 
         // Fetch offline token
-        auto offline_result = generate_offline_token(license_key, device_id, 30);
+        auto offline_result = generate_offline_token(license_key, device_id, 0, session);
         if (offline_result.is_ok()) {
             auto& offline = offline_result.value();
 
@@ -2711,7 +3167,8 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
             }
 
             // Immediately verify offline token locally (matches Swift SDK behavior)
-            auto verify_result = verify_cached_offline();
+            int64_t valid_until = 0;
+            auto verify_result = verify_cached_offline(license_key, valid_until);
             if (verify_result.is_ok()) {
                 auto& result = verify_result.value();
                 if (result.valid) {
@@ -2728,8 +3185,8 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         }
     }
 
-    void update_storage_license(const std::string& license_key, const std::string& device_id,
-                                const ValidationResult& validation) {
+    bool update_storage_license(const std::string& license_key, const std::string& device_id,
+                                const ValidationResult& validation, const SharedSession& observed) {
         CachedLicense cached;
         cached.license_key = license_key;
         cached.device_id = device_id;
@@ -2737,13 +3194,31 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         cached.last_validated = std::chrono::system_clock::now();
         cached.validation = validation;
         cached.license_data = validation.license;
-        storage_->set_license(cached);
+        const auto previous = storage_->get_license();
+        bool superseded_by_peer = false;
+        const auto current = [&] {
+            superseded_by_peer = !session_unchanged(observed, license_key);
+            return !superseded_by_peer;
+        };
+        const bool saved = files_ ? files_->set_license_if(cached, current)
+                                  : storage_->set_license(cached);
+        if (superseded_by_peer)
+            return false;
+        clear_denial_latch();
+        if (!saved && previous && previous->validation &&
+            !previous->validation->valid && is_authoritative_denial_code(previous->validation->code) &&
+            previous->device_id == device_id && constant_time_equal(previous->license_key, license_key)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            superseded_denial_ = SupersededDenial{
+                license_key, device_id, previous->last_validated, previous->validation->code};
+        }
 
         // Update last seen timestamp
         storage_->set_last_seen_timestamp(
             static_cast<double>(std::chrono::duration_cast<std::chrono::seconds>(
                                     std::chrono::system_clock::now().time_since_epoch())
                                     .count()));
+        return true;
     }
 
     // Remove completed futures from the list (must hold futures_mutex_)
@@ -2782,7 +3257,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
     }
 
     // Network recheck timer management
-    void start_network_recheck() {
+    void start_network_recheck(std::uint64_t expected) {
         if (shutdown_started_.load())
             return;
         if (network_recheck_worker_owner == this) {
@@ -2793,6 +3268,9 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         std::thread retired_worker;
         std::uint64_t operation = 0;
         {
+            std::lock_guard<std::mutex> commit(session_commit_mutex_);
+            if (expected != generation())
+                return;
             std::lock_guard<std::mutex> lifecycle_lock(network_recheck_lifecycle_mutex_);
             operation = ++network_recheck_operation_;
             auto signal = std::atomic_load(&network_recheck_signal_);
@@ -2806,8 +3284,10 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         if (retired_worker.joinable())
             retired_worker.join();
 
+        std::lock_guard<std::mutex> commit(session_commit_mutex_);
         std::lock_guard<std::mutex> lifecycle_lock(network_recheck_lifecycle_mutex_);
-        if (shutdown_started_.load() || operation != network_recheck_operation_ ||
+        if (expected != generation() || shutdown_started_.load() ||
+            operation != network_recheck_operation_ ||
             !valid_timer_interval(config_.network_recheck_interval) ||
             config_.network_recheck_interval == 0.0) {
             return;
@@ -2839,6 +3319,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                         self->event_bus_.emit(events::NETWORK_ONLINE,
                                               std::map<std::string, std::string>{});
 
+                        const auto session = self->generation();
                         if (!signal->running)
                             break;
 
@@ -2847,11 +3328,12 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
 
                         auto license_key = self->reconnect_license_key();
                         if (!license_key.empty()) {
-                            auto validation_result = self->validate(license_key, "");
-                            if (validation_result.is_ok() && validation_result.value().valid) {
-                                self->start_auto_validation(license_key);
-                                self->start_heartbeat(license_key);
-                                self->start_offline_refresh(license_key);
+                            auto validation_result = self->validate(license_key, "", session);
+                            if (validation_result.is_ok() && validation_result.value().valid &&
+                                !validation_result.value().offline && session == self->generation()) {
+                                self->start_auto_validation(license_key, session);
+                                self->start_heartbeat(license_key, session);
+                                self->start_offline_refresh(license_key, session);
                             }
                         }
                     }
@@ -2898,7 +3380,7 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
     }
 
     // Offline license refresh timer management
-    void start_offline_refresh(const std::string& license_key) {
+    void start_offline_refresh(const std::string& license_key, std::uint64_t expected) {
         if (shutdown_started_.load())
             return;
         if (offline_refresh_worker_owner == this) {
@@ -2909,6 +3391,9 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         std::thread retired_worker;
         std::uint64_t operation = 0;
         {
+            std::lock_guard<std::mutex> commit(session_commit_mutex_);
+            if (expected != generation())
+                return;
             std::lock_guard<std::mutex> lifecycle_lock(offline_refresh_lifecycle_mutex_);
             operation = ++offline_refresh_operation_;
             auto signal = std::atomic_load(&offline_refresh_signal_);
@@ -2922,8 +3407,10 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
         if (retired_worker.joinable())
             retired_worker.join();
 
+        std::lock_guard<std::mutex> commit(session_commit_mutex_);
         std::lock_guard<std::mutex> lifecycle_lock(offline_refresh_lifecycle_mutex_);
-        if (shutdown_started_.load() || operation != offline_refresh_operation_ ||
+        if (expected != generation() || shutdown_started_.load() ||
+            operation != offline_refresh_operation_ ||
             !offline_policy_is_enabled() ||
             !valid_timer_interval(config_.offline_license_refresh_interval) ||
             config_.offline_license_refresh_interval == 0.0 || !is_safe_text(license_key, 512)) {
@@ -2954,13 +3441,14 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
                         break;
                     lock.unlock();
 
+                    const auto session = self->generation();
                     std::string license_key;
                     {
                         std::lock_guard<std::mutex> state_lock(self->mutex_);
                         license_key = self->offline_refresh_license_key_;
                     }
-                    if (!license_key.empty()) {
-                        self->sync_offline_assets_impl(license_key, self->device_id_);
+                    if (!license_key.empty() && signal->running) {
+                        self->sync_offline_assets_impl(license_key, self->device_id_, session);
                     }
                 }
             });
@@ -3031,16 +3519,38 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
     bool device_id_auto_generated_ = false;
     std::unique_ptr<http::HttpClient> http_client_;
     std::unique_ptr<StorageInterface> storage_;
+    FileStorage* files_ = nullptr; // Non-owning. Storage is fixed at construction.
     std::optional<Activation> current_activation_;
     std::optional<License> cached_license_;
     std::optional<ValidationResult> cached_validation_;
+    int64_t offline_authority_until_ = 0;
     // In-process authoritative denial (guarded by mutex_). It holds even when
     // the denial record could not be written, and only an online validation
     // success, deactivation, revocation or reset() clears it.
     std::optional<ValidationResult> denial_latch_;
+    // An online acceptance can supersede an unwritable decision only in this
+    // process and only for the exact persisted rejection it replaced.
+    struct SupersededDenial {
+        std::string key;
+        std::string device;
+        Timestamp validated_at;
+        std::string code;
+
+        bool matches(const CachedLicense& record) const {
+            return record.last_validated == validated_at && record.validation &&
+                   record.validation->code == code && record.device_id == device &&
+                   constant_time_equal(record.license_key, key);
+        }
+    };
+    std::optional<SupersededDenial> superseded_denial_;
     bool denial_persisted_ = false;
     std::unordered_map<std::string, std::string> trusted_signing_keys_;
     mutable std::mutex mutex_;
+
+    // Serialize the session check and its memory + disk changes. Take this
+    // lock before mutex_ and never hold it over HTTP, callbacks or joins.
+    std::mutex session_commit_mutex_;
+    std::atomic<std::uint64_t> session_generation_{0};
 
     // Event bus
     EventBus event_bus_;
@@ -3103,19 +3613,27 @@ Client& Client::operator=(Client&& other) noexcept {
 Result<ValidationResult> Client::validate(const std::string& license_key,
                                           const std::string& device_id) {
     auto impl = impl_;
-    return impl->validate(license_key, device_id);
+    return impl->validate(license_key, device_id, impl->generation());
 }
 
 Result<Activation> Client::activate(const std::string& license_key, const std::string& device_id,
                                     const std::string& device_name, const Metadata& metadata) {
+    return activate_with_details(license_key, device_id, device_name, metadata).result;
+}
+
+ActivationDetails Client::activate_with_details(const std::string& license_key,
+                                                const std::string& device_id,
+                                                const std::string& device_name,
+                                                const Metadata& metadata) {
     auto impl = impl_;
-    return impl->activate(license_key, device_id, device_name, metadata);
+    return impl->activate_with_details(license_key, device_id, device_name, metadata,
+                                       impl->generation());
 }
 
 Result<Deactivation> Client::deactivate(const std::string& license_key,
                                         const std::string& device_id) {
     auto impl = impl_;
-    return impl->deactivate(license_key, device_id);
+    return impl->deactivate(license_key, device_id, impl->generation());
 }
 
 void Client::validate_async(const std::string& license_key, AsyncCallback callback,
@@ -3127,8 +3645,23 @@ void Client::validate_async(const std::string& license_key, AsyncCallback callba
 void Client::activate_async(const std::string& license_key, ActivationCallback callback,
                             const std::string& device_id, const std::string& device_name,
                             const Metadata& metadata) {
+    activate_with_details_async(
+        license_key,
+        [callback = std::move(callback)](ActivationDetails details) {
+            if (callback)
+                callback(std::move(details.result));
+        },
+        device_id, device_name, metadata);
+}
+
+void Client::activate_with_details_async(const std::string& license_key,
+                                         ActivationDetailsCallback callback,
+                                         const std::string& device_id,
+                                         const std::string& device_name,
+                                         const Metadata& metadata) {
     auto impl = impl_;
-    impl->activate_async(license_key, std::move(callback), device_id, device_name, metadata);
+    impl->activate_with_details_async(license_key, std::move(callback), device_id, device_name,
+                                      metadata);
 }
 
 void Client::deactivate_async(const std::string& license_key, DeactivationCallback callback,
@@ -3140,7 +3673,7 @@ void Client::deactivate_async(const std::string& license_key, DeactivationCallba
 Result<HeartbeatResponse> Client::heartbeat(const std::string& license_key,
                                             const std::string& device_id) {
     auto impl = impl_;
-    return impl->heartbeat(license_key, device_id);
+    return impl->heartbeat(license_key, device_id, impl->generation());
 }
 
 void Client::heartbeat_async(const std::string& license_key, HeartbeatCallback callback,
@@ -3152,13 +3685,21 @@ void Client::heartbeat_async(const std::string& license_key, HeartbeatCallback c
 Result<OfflineToken> Client::generate_offline_token(const std::string& license_key,
                                                     const std::string& device_id, int ttl_days) {
     auto impl = impl_;
-    return impl->generate_offline_token(license_key, device_id, ttl_days);
+    return impl->generate_offline_token(license_key, device_id, ttl_days, impl->generation());
 }
 
 Result<MachineFile> Client::checkout_machine_file(const std::string& license_key,
                                                   const std::string& device_id, int ttl_days) {
     auto impl = impl_;
-    return impl->checkout_machine_file(license_key, device_id, ttl_days);
+    return impl->checkout_machine_file(license_key, device_id, ttl_days, impl->generation());
+}
+
+Result<MachineFile> Client::checkout_machine_file(const std::string& license_key,
+                                                  const std::string& device_id, int ttl_days,
+                                                  int grace_days) {
+    auto impl = impl_;
+    return impl->checkout_machine_file(license_key, device_id, ttl_days, impl->generation(),
+                                        grace_days);
 }
 
 Result<bool> Client::verify_offline_token(const OfflineToken& offline_token,
@@ -3187,7 +3728,7 @@ void Client::sync_offline_assets() {
 
 void Client::start_auto_validation(const std::string& license_key) {
     auto impl = impl_;
-    impl->start_auto_validation(license_key);
+    impl->start_auto_validation(license_key, impl->generation());
 }
 
 void Client::stop_auto_validation() {
@@ -3202,7 +3743,7 @@ bool Client::is_auto_validating() const {
 
 void Client::start_heartbeat(const std::string& license_key) {
     auto impl = impl_;
-    impl->start_heartbeat(license_key);
+    impl->start_heartbeat(license_key, impl->generation());
 }
 
 void Client::stop_heartbeat() {
@@ -3217,7 +3758,7 @@ bool Client::is_heartbeat_running() const {
 
 RestoreResult Client::restore_license() {
     auto impl = impl_;
-    return impl->restore_license();
+    return impl->restore_license(impl->generation());
 }
 
 void Client::restore_license_async(RestoreCallback callback) {

@@ -118,6 +118,23 @@ TEST(JsonMetadataTest, MetadataToJson) {
 
 // ==================== Entitlement Parsing Tests ====================
 
+TEST(JsonEntitlementTest, OnlineVersionBoundsAreOptionalAndSurviveLicenseCacheRoundTrip) {
+    auto legacy = parse_entitlement({{"key", "updates"}, {"below_version", nullptr}});
+    EXPECT_FALSE(legacy.minimum_version);
+    EXPECT_FALSE(legacy.below_version);
+
+    auto license = parse_license({{"key", "TEST"},
+                                  {"active_entitlements",
+                                   {{{"key", "updates"},
+                                     {"minimum_version", "3.2"},
+                                     {"below_version", "4.0"}}}}});
+    const auto stored = parse_license(license_to_json(license));
+    ASSERT_EQ(1U, stored.active_entitlements().size());
+    const auto& updates = stored.active_entitlements().front();
+    EXPECT_EQ("3.2", updates.minimum_version);
+    EXPECT_EQ("4.0", updates.below_version);
+}
+
 TEST(JsonEntitlementTest, ParseEntitlementWithExpiry) {
     nlohmann::json j = {{"key", "updates"}, {"expires_at", "2027-01-01T00:00:00Z"}};
 
@@ -764,6 +781,8 @@ TEST(JsonErrorCodeMappingTest, ServerSentCodesMapToTheirErrorCode) {
     EXPECT_EQ(error_code_to_error_code("revoked"), ErrorCode::LicenseRevoked);
     EXPECT_EQ(error_code_to_error_code("suspended"), ErrorCode::LicenseSuspended);
     EXPECT_EQ(error_code_to_error_code("not_active"), ErrorCode::LicenseNotActive);
+    EXPECT_EQ(error_code_to_error_code("not_started"), ErrorCode::LicenseNotStarted);
+    EXPECT_EQ(error_code_to_error_code("license_not_started"), ErrorCode::LicenseNotStarted);
     EXPECT_EQ(error_code_to_error_code("device_not_activated"), ErrorCode::DeviceNotActivated);
     EXPECT_EQ(error_code_to_error_code("parameter_missing"), ErrorCode::MissingParameter);
     EXPECT_EQ(error_code_to_error_code("missing_scope"), ErrorCode::PermissionDenied);

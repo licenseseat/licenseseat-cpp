@@ -21,7 +21,7 @@
 namespace licenseseat {
 
 /// Library version
-constexpr const char* VERSION = "0.8.0";
+constexpr const char* VERSION = "0.9.0";
 
 /// Metadata type used throughout the SDK
 using Metadata = std::map<std::string, std::string>;
@@ -356,6 +356,8 @@ struct Entitlement {
     std::string key;                     // Feature/entitlement key (e.g., "updates")
     std::optional<Timestamp> expires_at; // Optional per-entitlement expiry
     Metadata metadata;                   // Per-entitlement metadata
+    std::optional<std::string> minimum_version = std::nullopt; // Inclusive updates floor
+    std::optional<std::string> below_version = std::nullopt;   // Exclusive updates ceiling
 };
 
 /**
@@ -696,7 +698,10 @@ struct DownloadToken {
 struct Deactivation {
     /// The server issues UUIDs, so this is an opaque string — never assume it is numeric.
     std::string activation_id;
-    Timestamp deactivated_at;
+    Timestamp deactivated_at{};
+    /// A matching HTTP 404 confirmed the activation was absent. The server
+    /// supplied no deactivation timestamp or ID in that case.
+    bool already_deactivated = false;
 };
 
 /**
@@ -825,6 +830,9 @@ struct Config {
 
     /// Enable debug logging
     bool debug = false;
+
+    /// Opt in to version checks without enabling optional telemetry.
+    std::string software_version;
 };
 
 /**
@@ -838,6 +846,15 @@ struct ValidationResult {
     bool offline = false;                    // Whether this was an offline validation
     License license;
     std::optional<Activation> activation; // Present when device was validated
+    // Last permissible boundary of a verified offline grant (exclusive Unix seconds).
+    std::optional<int64_t> offline_valid_until;
+};
+
+/// One activation attempt, including the server's machine-readable refusal when available.
+/// The legacy Result and its ErrorCode keep their existing HTTP fallback semantics.
+struct ActivationDetails {
+    Result<Activation> result;
+    std::optional<std::string> api_error_code = std::nullopt;
 };
 
 /**
@@ -859,6 +876,7 @@ class Subscription;
 using EventHandler = std::function<void(const std::any&)>;
 using AsyncCallback = std::function<void(Result<ValidationResult>)>;
 using ActivationCallback = std::function<void(Result<Activation>)>;
+using ActivationDetailsCallback = std::function<void(ActivationDetails)>;
 using DeactivationCallback = std::function<void(Result<Deactivation>)>;
 using OfflineTokenCallback = std::function<void(Result<OfflineToken>)>;
 using HeartbeatCallback = std::function<void(Result<HeartbeatResponse>)>;
@@ -939,6 +957,13 @@ class Client {
                                               const std::string& device_name = "",
                                               const Metadata& metadata = {});
 
+    /// Activate and retain this request's validated error.code. The optional code is empty
+    /// on success, local failures and responses without a usable server code.
+    [[nodiscard]] ActivationDetails activate_with_details(const std::string& license_key,
+                                                         const std::string& device_id = "",
+                                                         const std::string& device_name = "",
+                                                         const Metadata& metadata = {});
+
     /// Deactivate a license on this device
     /// @param license_key The license key to deactivate
     /// @param device_id Device ID to deactivate (required)
@@ -963,6 +988,13 @@ class Client {
     void activate_async(const std::string& license_key, ActivationCallback callback,
                         const std::string& device_id = "", const std::string& device_name = "",
                         const Metadata& metadata = {});
+
+    /// The callback owns the details of this attempt, even if other requests overlap.
+    void activate_with_details_async(const std::string& license_key,
+                                     ActivationDetailsCallback callback,
+                                     const std::string& device_id = "",
+                                     const std::string& device_name = "",
+                                     const Metadata& metadata = {});
 
     /// Deactivate a license asynchronously
     /// @param license_key The license key to deactivate
@@ -992,7 +1024,8 @@ class Client {
     /// Machine files are preferred for new integrations.
     /// @param license_key The license key to generate offline token for
     /// @param device_id Optional device ID (required for hardware_locked licenses)
-    /// @param ttl_days Token lifetime in days (default: 30, max: 90)
+    /// @param ttl_days Direct calls request 30 days by default. Pass 0 for the plan default.
+    /// The server applies the plan maximum to any requested lifetime.
     [[nodiscard]] Result<OfflineToken> generate_offline_token(const std::string& license_key,
                                                               const std::string& device_id = "",
                                                               int ttl_days = 30);
@@ -1000,10 +1033,17 @@ class Client {
     /// Generate a machine file from the server
     /// @param license_key The license key to generate a machine file for
     /// @param device_id Optional device fingerprint (uses config if empty)
-    /// @param ttl_days Requested machine-file lifetime in days
+    /// @param ttl_days Requested machine-file lifetime in days, or 0 for the plan default
     [[nodiscard]] Result<MachineFile> checkout_machine_file(const std::string& license_key,
                                                             const std::string& device_id = "",
                                                             int ttl_days = 0);
+
+    /// Request a machine file with explicit server-side grace (0–30 days).
+    /// Use the three-argument overload to leave grace to the product policy.
+    /// A zero TTL uses the server's default, while zero grace requests none.
+    [[nodiscard]] Result<MachineFile> checkout_machine_file(const std::string& license_key,
+                                                            const std::string& device_id,
+                                                            int ttl_days, int grace_days);
 
     /// Verify a legacy offline token locally (no network required)
     /// @param offline_token The offline token to verify

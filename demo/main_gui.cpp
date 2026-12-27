@@ -861,13 +861,13 @@ void DrawLicenseModal(AppState& state) {
             state.sdk->deactivate_async(
                 key,
                 [&state](licenseseat::Result<licenseseat::Deactivation> result) {
-                    if (result.is_ok() ||
-                        result.error_code() == licenseseat::ErrorCode::ActivationNotFound) {
+                    if (result.is_ok()) {
+                        const bool absent = result.value().already_deactivated;
                         state.sdk->reset();
                         state.licensed = false;
                         state.license_key.clear();
                         state.license_status =
-                            result.is_ok() ? "Deactivated" : "Activation not found";
+                            absent ? "Device already removed" : "Deactivated";
                         state.machine_file_status.clear();
                         state.offline_token_status.clear();
                         state.offline_cache_status.clear();
@@ -877,8 +877,8 @@ void DrawLicenseModal(AppState& state) {
                             g_synth.wave_type = WAVE_SINE;
                         }
                         memset(state.key_input, 0, sizeof(state.key_input));
-                        state.queue_toast(result.is_ok() ? "Device deactivated" : "Local data cleared",
-                                          result.is_ok() ? ORANGE : GRAY);
+                        state.queue_toast(absent ? "Device already removed" : "Device deactivated",
+                                          absent ? GRAY : ORANGE);
                         state.show_license_modal = false;
                         state.key_input_edit = false;
                     } else {

@@ -6,7 +6,7 @@ import os
 
 class LicenseSeatConan(ConanFile):
     name = "licenseseat"
-    version = "0.8.0"
+    version = "0.9.0"
     license = "MIT"
     author = "LicenseSeat"
     url = "https://github.com/licenseseat/licenseseat-cpp"

@@ -61,3 +61,19 @@ add_executable(offline_workflow_test offline_workflow_test.cpp)
 target_include_directories(offline_workflow_test SYSTEM PRIVATE ${BUNDLED_DEPS_INCLUDE})
 target_compile_definitions(offline_workflow_test PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT)
 target_link_libraries(offline_workflow_test PRIVATE licenseseat::licenseseat)
+
+option(LICENSESEAT_BUILD_JUCE_TESTS "Build JUCE adapter tests (requires JUCE)" OFF)
+if(LICENSESEAT_BUILD_JUCE_TESTS)
+    if(NOT TARGET juce::juce_events)
+        find_package(JUCE CONFIG REQUIRED)
+    endif()
+    set(JUCE_ADAPTER_DIR "${CMAKE_CURRENT_LIST_DIR}/../integrations/juce")
+    add_executable(licenseseat_juce_tests "${JUCE_ADAPTER_DIR}/Tests/test_juce.cpp")
+    target_include_directories(licenseseat_juce_tests PRIVATE
+        "${JUCE_ADAPTER_DIR}/Source" "${JUCE_ADAPTER_DIR}/Tests" ${BUNDLED_DEPS_INCLUDE})
+    target_compile_definitions(licenseseat_juce_tests PRIVATE CPPHTTPLIB_OPENSSL_SUPPORT
+        JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1 JUCE_STANDALONE_APPLICATION=1)
+    target_link_libraries(licenseseat_juce_tests PRIVATE licenseseat::licenseseat
+        juce::juce_events GTest::gtest GTest::gtest_main)
+    gtest_discover_tests(licenseseat_juce_tests)
+endif()
