@@ -495,9 +495,7 @@ TEST_F(FileStorageTest, CreatesDirectoryIfNotExists) {
     EXPECT_TRUE(std::filesystem::exists(new_dir));
 }
 
-TEST_F(FileStorageTest, ConcurrentReadsObserveOnlyCompleteAtomicSnapshots) {
-    FileStorage storage(temp_dir.path().string());
-
+void check_concurrent_snapshots(FileStorage& writer, FileStorage& reader) {
     CachedLicense first;
     first.license_key = "FIRST-LICENSE";
     first.device_id = "first-device";
@@ -510,36 +508,37 @@ TEST_F(FileStorageTest, ConcurrentReadsObserveOnlyCompleteAtomicSnapshots) {
     second.activated_at = std::chrono::system_clock::time_point(std::chrono::seconds(200));
     second.last_validated = std::chrono::system_clock::time_point(std::chrono::seconds(201));
 
-    ASSERT_TRUE(storage.set_license(first));
+    ASSERT_TRUE(writer.set_license(first));
 
     std::atomic<bool> start{false};
-    std::atomic<bool> failed{false};
+    std::atomic<int> failed_writes{0}, missing_reads{0}, mixed_reads{0};
     std::vector<std::thread> threads;
 
     threads.emplace_back([&]() {
         while (!start.load(std::memory_order_acquire))
             std::this_thread::yield();
         for (int iteration = 0; iteration < 250; ++iteration) {
-            if (!storage.set_license(iteration % 2 == 0 ? second : first))
-                failed.store(true, std::memory_order_relaxed);
+            if (!writer.set_license(iteration % 2 == 0 ? second : first))
+                ++failed_writes;
         }
     });
 
-    for (int reader = 0; reader < 4; ++reader) {
+    for (int index = 0; index < 4; ++index) {
         threads.emplace_back([&]() {
             while (!start.load(std::memory_order_acquire))
                 std::this_thread::yield();
             for (int iteration = 0; iteration < 500; ++iteration) {
-                const auto cached = storage.get_license();
-                if (!cached ||
-                    (cached->license_key == first.license_key &&
-                     cached->device_id != first.device_id) ||
-                    (cached->license_key == second.license_key &&
-                     cached->device_id != second.device_id) ||
-                    (cached->license_key != first.license_key &&
-                     cached->license_key != second.license_key)) {
-                    failed.store(true, std::memory_order_relaxed);
+                const auto cached = reader.get_license();
+                if (!cached) {
+                    ++missing_reads;
+                    continue;
                 }
+                const auto& expected = cached->license_key == first.license_key ? first : second;
+                if (cached->license_key != expected.license_key ||
+                    cached->device_id != expected.device_id ||
+                    cached->activated_at != expected.activated_at ||
+                    cached->last_validated != expected.last_validated)
+                    ++mixed_reads;
             }
         });
     }
@@ -548,7 +547,20 @@ TEST_F(FileStorageTest, ConcurrentReadsObserveOnlyCompleteAtomicSnapshots) {
     for (auto& thread : threads)
         thread.join();
 
-    EXPECT_FALSE(failed.load(std::memory_order_relaxed));
+    EXPECT_EQ(failed_writes.load(), 0);
+    EXPECT_EQ(missing_reads.load(), 0);
+    EXPECT_EQ(mixed_reads.load(), 0);
+}
+
+TEST_F(FileStorageTest, ConcurrentReadsObserveOnlyCompleteAtomicSnapshots) {
+    FileStorage storage(temp_dir.path().string());
+    check_concurrent_snapshots(storage, storage);
+}
+
+TEST_F(FileStorageTest, SeparateStoresObserveOnlyCompleteAtomicSnapshots) {
+    FileStorage writer(temp_dir.path().string());
+    FileStorage reader(temp_dir.path().string());
+    check_concurrent_snapshots(writer, reader);
 }
 
 // ==================== Full License Data Serialization Tests ====================

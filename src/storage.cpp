@@ -29,6 +29,21 @@ namespace {
 
 constexpr std::uintmax_t MAX_STORAGE_FILE_BYTES = 2 * 1024 * 1024;
 
+// Atomic replacement protects an already-open snapshot. Also exclude a rename
+// while another instance is resolving and opening the same destination. This
+// is separate from CacheCommitLock because a writer's predicate reads the cache.
+std::mutex snapshot_mutex;
+
+bool publish_snapshot(const std::filesystem::path& temporary, const std::filesystem::path& path) {
+    std::lock_guard<std::mutex> lock(snapshot_mutex);
+#ifndef _WIN32
+    return ::rename(temporary.c_str(), path.c_str()) == 0;
+#else
+    return MoveFileExW(temporary.c_str(), path.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#endif
+}
+
 bool safe_storage_name(const std::string& value, std::size_t maximum) {
     return !value.empty() && value.size() <= maximum &&
            std::all_of(value.begin(), value.end(), [](unsigned char character) {
@@ -238,7 +253,7 @@ bool FileStorage::write_file(const std::filesystem::path& path, const std::strin
             return false;
         }
 
-        if (::rename(temporary.c_str(), path.c_str()) != 0) {
+        if (!publish_snapshot(temporary, path)) {
             std::filesystem::remove(temporary);
             return false;
         }
@@ -279,8 +294,7 @@ bool FileStorage::write_file(const std::filesystem::path& path, const std::strin
 
         // Never delete the previous verified snapshot to work around an
         // open reader. A failed replacement leaves that snapshot available.
-        if (!MoveFileExW(temporary.c_str(), path.c_str(),
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (!publish_snapshot(temporary, path)) {
             std::filesystem::remove(temporary);
             return false;
         }
@@ -293,13 +307,14 @@ bool FileStorage::write_file(const std::filesystem::path& path, const std::strin
 
 std::optional<std::string> FileStorage::read_file(const std::filesystem::path& path) {
     try {
+        std::unique_lock<std::mutex> snapshot(snapshot_mutex);
         const auto status = std::filesystem::symlink_status(path);
         if (!std::filesystem::exists(status) || std::filesystem::is_symlink(status) ||
             !std::filesystem::is_regular_file(status))
             return std::nullopt;
 
 #ifndef _WIN32
-        const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (descriptor < 0)
             return std::nullopt;
 
@@ -311,6 +326,9 @@ std::optional<std::string> FileStorage::read_file(const std::filesystem::path& p
             return std::nullopt;
         }
 
+        // POSIX keeps the old inode readable after rename. On Windows the
+        // stream must close before another instance can replace the file.
+        snapshot.unlock();
         std::string content(static_cast<std::size_t>(file_status.st_size), '\0');
         std::size_t received = 0;
         while (received < content.size()) {
