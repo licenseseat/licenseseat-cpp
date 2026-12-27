@@ -1477,16 +1477,21 @@ int main() {
     SetExitKey(0);  // Disable ESC closing the app
     SetTargetFPS(60);
 
-    // Initialize audio
-    InitAudioDevice();
-    SetAudioStreamBufferSizeDefault(MAX_SAMPLES_PER_UPDATE);
-    AudioStream stream = LoadAudioStream(SAMPLE_RATE, 16, 1);
-    SetAudioStreamCallback(stream, SynthCallback);
-    PlayAudioStream(stream);
-
-    // Initialize noise buffer
+    // Fill the noise table before the audio thread can read it.
     for (int i = 0; i < 32; i++) {
         g_synth.noiseBuffer[i] = ((float)(rand() % 2001) - 1000) / 1000.0f;
+    }
+
+    // The controls and licensing demo still work without an audio device.
+    InitAudioDevice();
+    AudioStream stream{};
+    if (IsAudioDeviceReady()) {
+        SetAudioStreamBufferSizeDefault(MAX_SAMPLES_PER_UPDATE);
+        stream = LoadAudioStream(SAMPLE_RATE, 16, 1);
+        if (IsAudioStreamValid(stream)) {
+            SetAudioStreamCallback(stream, SynthCallback);
+            PlayAudioStream(stream);
+        }
     }
 
     // Setup GUI style - dark colors, default font
@@ -1813,9 +1818,11 @@ int main() {
         EndDrawing();
     }
 
-    StopAudioStream(stream);
-    UnloadAudioStream(stream);
-    CloseAudioDevice();
+    if (IsAudioStreamValid(stream)) {
+        StopAudioStream(stream);
+        UnloadAudioStream(stream);
+    }
+    if (IsAudioDeviceReady()) CloseAudioDevice();
     CloseWindow();
     return 0;
 }

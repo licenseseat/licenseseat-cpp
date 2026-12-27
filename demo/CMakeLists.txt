@@ -30,7 +30,10 @@ if(EMSCRIPTEN)
     set(WASM_BUILD ON)
 else()
     set(WASM_BUILD OFF)
-    # Add parent LicenseSeat SDK (native builds only)
+    # A standalone demo build needs the SDK library only. Keep explicit
+    # -D choices available to developers building the SDK targets too.
+    option(LICENSESEAT_BUILD_TESTS "Build the SDK tests alongside SynthDemo" OFF)
+    option(LICENSESEAT_BUILD_EXAMPLES "Build the SDK examples alongside SynthDemo" OFF)
     add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/.. ${CMAKE_CURRENT_BINARY_DIR}/licenseseat)
 endif()
 
