@@ -6,7 +6,8 @@ This script generates a single-header distribution of the SDK for easy
 integration into projects like VST plugins and Unreal Engine games.
 
 Usage:
-    python scripts/amalgamate.py > dist/licenseseat_single.hpp
+    mkdir -p dist
+    python3 scripts/amalgamate.py > dist/licenseseat_single.hpp
 
 The generated header uses the following pattern:
     - All declarations are in the header

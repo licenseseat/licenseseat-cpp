@@ -4,50 +4,69 @@ All notable changes to the LicenseSeat C++ SDK will be documented in this file.
 
 ## [Unreleased]
 
-### Added
-
-- The optional C binding provides a Windows DLL for x86 and x64, C and Delphi declarations, a VB6 module and a local machine-file verifier. The C++ library and single-header distribution keep their existing interfaces.
-- `activate_with_details` and `activate_with_details_async` expose the server's optional activation error code per call. The `activation:error` event keeps its message and adds a validated `code` when present. Both JUCE adapters offer detailed callbacks. Existing activation signatures, result layouts and error values are unchanged.
-
-### Fixed
-
-- Coordinate shared per-user cache writes across C++ plug-in hosts. Delayed checkouts preserve newer signed grants, including a shorter lifetime or zero grace. An overlapping checkout with ambiguous ordering reports a validation error so the host can restore and retry.
-- A local release or reset supersedes delayed activation, validation and offline-grant writes by other clients sharing that installation. Legacy token readiness now requires a successful local save.
-
 ## [0.9.0] - 2026-12-27
 
-### Binary compatibility
+### Upgrading from 0.8.0
 
-- Rebuild host applications and plugins against matching 0.9 headers and binaries. Public C++ data structures changed layout. The shared library now uses ABI 0.9 and CMake rejects requests for a different 0.x minor.
+- Rebuild applications and plug-ins against matching 0.9 headers and libraries.
+  The layouts of `Config`, `Entitlement`, `ValidationResult` and `Deactivation`
+  changed. Shared builds now use ABI 0.9, and the CMake package checks the
+  requested major and minor version while the SDK is below 1.0.
+- Both [JUCE adapters](integrations/juce/README.md) require the C++17 core and
+  OpenSSL. They now use the same device fingerprint. If an existing installation
+  used the older Standalone identifier, supply its previous ID in
+  `Config::device_id` while migrating to avoid taking another seat.
+- Use one adapter per product per host process. Call `restoreAsync()` after
+  plug-in scanning and keep work that can block off the audio thread. Use
+  `isValid()` for access. A failed recheck can report a transport error, HTTP
+  408 or 5xx while the same unexpired grant remains usable. An explicit denial
+  clears access. An outage never grants access or extends the deadline.
 
 ### Added
 
-- Set `software_version` independently of optional telemetry for activation, validation, heartbeats and offline-grant requests. Online entitlements preserve the optional minimum and upper version bounds.
-- Request 0–30 grace days at machine-file checkout, including an explicit zero. Existing calls keep the server default.
-- The JUCE adapters restore a session asynchronously with a stable device ID. The Python example runs the native verifier as a local subprocess with a pinned public key.
+- The [Windows C binding](bindings/c/README.md) provides separate x86 and x64
+  DLL archives with a C header, import library, VB6 module and Delphi declarations.
+  Match the DLL to the calling process. VB6 uses x86. The seven C functions
+  cover client creation, activation, validation, deactivation, entitlement
+  checks, local machine-file verification and cleanup. The Windows C++ archive
+  remains x64.
+- `activate_with_details` and `activate_with_details_async` expose the optional
+  server error code for one attempt. The original methods remain available.
+  The `activation:error` event keeps its message and adds a validated `code`
+  when available. Both JUCE adapters provide `activateWithDetailsAsync`.
+- Set `Config::software_version` independently of optional telemetry for
+  activation, validation, heartbeats and offline-grant requests. Online
+  entitlements preserve `minimum_version` and `below_version` when supplied.
+- The fourth argument to `checkout_machine_file` requests 0–30 days of grace.
+  Zero requests no grace. Omit the argument for the server default.
+- The [Python example](examples/python/README.md) calls the native verifier
+  locally using a pinned public key.
 
 ### Fixed
 
-- Automatic refresh now follows the plan's default lifetime for machine files and optional legacy tokens. The reported offline deadline includes any earlier license expiry for both formats.
-- A license waiting for its first online activation now maps the server's `not_started` error to `LicenseNotStarted`. A cached grant cannot override this refusal.
-- The single-header build works with GCC treating linkage warnings as errors. Its example enables HTTPS and lists the required HTTP header for offline builds.
-- A reset in a synchronous offline callback stops pending checkout and suppresses stale validation results and machine-file readiness events.
-- Resetting, replacing or releasing a local session invalidates pending writes. Delayed responses cannot restore a previous session or its offline artifacts. Superseded operations report a validation error. Local deactivation stops background checks.
-- Restoring from a cached grant reports offline status even when the health endpoint worked but validation lost connectivity.
-- Offline validation requires the requested key and device to match this machine's signed grant. A query for another device cannot replace the local session.
-- Recheck the license and verified offline deadlines while the process runs. Offline validation now populates the current license from the verified grant.
-- A server rejection after a remote seat release prevents offline fallback, including after a restart. A successful online validation restores eligibility.
-- Respect a new server denial received during offline event delivery. A later successful online check supersedes an unwritable denial for that same session and device.
-- Return `already_deactivated` on deactivation for HTTP 404 `activation_not_found` or the exact legacy `not_found` and `Activation not found.` pair. Keep other 404s as errors and leave the timestamp unset when the seat was already absent.
-- Return `SSLError` for a failed TLS handshake, certificate, hostname or trust store. Map HTTP 408 to `ConnectionTimeout` and version denials to `PermissionDenied`.
-- API errors now map to their `ErrorCode` for the codes the server actually sends.
-  `error_code_to_error_code` only knew `license_expired`, `license_revoked`,
-  `license_suspended`, `license_not_active`, `missing_parameter` and `forbidden`,
-  which the server never sends, so an activation refused as `expired`, `revoked`,
-  `suspended` or `not_active` came back as `ErrorCode::ValidationFailed` (from the
-  422 status) instead of `LicenseExpired`, `LicenseRevoked`, `LicenseSuspended` or
-  `LicenseNotActive`. `parameter_missing` now maps to `MissingParameter` and
-  `missing_scope` to `PermissionDenied`. The old spellings still map.
+- A matching deactivation response with HTTP 404 and `activation_not_found`,
+  or the legacy `not_found` and `Activation not found.` pair, reports
+  `already_deactivated` without inventing an activation ID or timestamp.
+  Unrelated or contradictory responses leave the local session intact.
+- Clients sharing a per-user cache coordinate writes. A delayed checkout
+  cannot replace a newer grant with a longer lifetime or more grace. Reset
+  and device release invalidate pending session writes. Use the same SDK
+  version in each process sharing the directory and leave the SDK lock
+  and reset files in place.
+- Restore and offline validation check the requested license and device,
+  report offline status and observe both grant and license expiry. Automatic
+  refresh uses the plan's default lifetime for machine files and optional
+  legacy tokens.
+- A server denial received during an offline callback takes precedence over
+  a pending success. A later successful validation can supersede an unwritable
+  older denial for that session and device. A fresh process still honors the
+  persisted decision.
+- License-state errors including `not_started` now recognize current and
+  legacy spellings. Version denials map to `PermissionDenied`, HTTP 408 to
+  `ConnectionTimeout` and TLS failures to `SSLError`.
+- The single-header build handles GCC linkage warnings. The native examples
+  validate access after activation. SynthDemo can build without GoogleTest
+  and run when no audio device is available.
 
 ## [0.8.0] - 2026-11-06
 

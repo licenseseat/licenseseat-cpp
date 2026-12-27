@@ -11,10 +11,16 @@ Both headers require the core `licenseseat::licenseseat` target and OpenSSL. The
 - LicenseSeat C++ SDK
 - OpenSSL, as required by the core SDK
 
-Add the SDK with CMake and link it to the target that includes the adapter:
+Use `LicenseSeatJuce` for new plug-ins. Start with a JUCE target that provides
+`JuceHeader.h` and the `juce_events` module. Replace `MyPlugin` and the SDK
+path below. Keep all three adapter headers together.
 
 ```cmake
+set(LICENSESEAT_BUILD_TESTS OFF)
+set(LICENSESEAT_BUILD_EXAMPLES OFF)
 add_subdirectory(path/to/licenseseat-cpp)
+target_include_directories(MyPlugin PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/path/to/licenseseat-cpp/integrations/juce/Source")
 target_link_libraries(MyPlugin PRIVATE licenseseat::licenseseat)
 ```
 
@@ -194,7 +200,8 @@ The adapters use shared operation state instead of detached threads that capture
 
 ## Adapter tests
 
-With JUCE available through CMake, configure with `LICENSESEAT_BUILD_TESTS=ON`
+With JUCE and GoogleTest available through CMake, configure the SDK separately
+with `LICENSESEAT_BUILD_TESTS=ON`
 and `LICENSESEAT_BUILD_JUCE_TESTS=ON`. Build the `licenseseat_juce_tests` target
 and run it locally. These tests use an ephemeral loopback server and a disposable
 cache directory. No production key is required.
