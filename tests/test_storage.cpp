@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <gtest/gtest.h>
 #include <licenseseat/storage.hpp>
+#include <stdexcept>
 #include <thread>
 
 namespace licenseseat {
@@ -11,11 +12,18 @@ namespace {
 // Helper to create a temporary directory for tests
 class TempDirectory {
   public:
-    TempDirectory() {
-        path_ = std::filesystem::temp_directory_path() /
-                ("licenseseat_test_" +
-                 std::to_string(std::chrono::system_clock::now().time_since_epoch().count()));
-        std::filesystem::create_directories(path_);
+    explicit TempDirectory(std::chrono::system_clock::time_point now =
+                               std::chrono::system_clock::now()) {
+        const auto root = std::filesystem::temp_directory_path();
+        const auto name = "licenseseat_test_" + std::to_string(now.time_since_epoch().count());
+        // Parallel CTest processes can start in the same clock tick. Only clean up a
+        // directory this fixture actually created.
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            path_ = root / (name + "_" + std::to_string(attempt));
+            if (std::filesystem::create_directory(path_))
+                return;
+        }
+        throw std::runtime_error("Could not reserve a unique storage test directory");
     }
 
     ~TempDirectory() {
@@ -29,6 +37,16 @@ class TempDirectory {
   private:
     std::filesystem::path path_;
 };
+
+TEST(TempDirectoryTest, SameTimestampKeepsFixturesSeparate) {
+    const auto now = std::chrono::system_clock::now();
+    TempDirectory first(now);
+    {
+        TempDirectory second(now);
+        EXPECT_NE(first.path(), second.path());
+    }
+    EXPECT_TRUE(std::filesystem::is_directory(first.path()));
+}
 
 // ==================== MemoryStorage Tests ====================
 
@@ -473,13 +491,14 @@ TEST_F(FileStorageTest, UsesOwnerOnlyPermissions) {
     license.license_key = "SAFE-KEY";
     ASSERT_TRUE(storage.set_license(license));
 
-    const auto directory_permissions = std::filesystem::status(temp_dir.path()).permissions();
-    const auto file_permissions =
-        std::filesystem::status(temp_dir.path() / "licenseseat_license.json").permissions();
+    const auto directory = std::filesystem::symlink_status(temp_dir.path());
+    ASSERT_TRUE(std::filesystem::is_directory(directory));
+    const auto file = std::filesystem::symlink_status(temp_dir.path() / "licenseseat_license.json");
+    ASSERT_TRUE(std::filesystem::is_regular_file(file));
     const auto group_or_other =
         std::filesystem::perms::group_all | std::filesystem::perms::others_all;
-    EXPECT_EQ(directory_permissions & group_or_other, std::filesystem::perms::none);
-    EXPECT_EQ(file_permissions & group_or_other, std::filesystem::perms::none);
+    EXPECT_EQ(directory.permissions() & group_or_other, std::filesystem::perms::none);
+    EXPECT_EQ(file.permissions() & group_or_other, std::filesystem::perms::none);
 }
 #endif
 

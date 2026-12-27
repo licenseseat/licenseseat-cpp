@@ -5,7 +5,8 @@
 #include <licenseseat/licenseseat.hpp>
 #include <licenseseat/events.hpp>
 
-#include <cstdlib>
+#include "environment.hpp"
+
 #include <exception>
 #include <filesystem>
 #include <iostream>
@@ -13,8 +14,7 @@
 
 namespace {
 std::string setting(const char* name) {
-    const char* value = std::getenv(name);
-    return value ? value : "";
+    return licenseseat_example::environment(name).value_or("");
 }
 
 int show_access(const licenseseat::Client& client) {

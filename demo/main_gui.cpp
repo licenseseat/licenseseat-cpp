@@ -25,6 +25,7 @@
 // 4000-0000-0000-0069  → Seat limit exceeded
 #define WASM_DEMO_MODE 1
 #else
+#include "../examples/environment.hpp"
 #include <licenseseat/licenseseat.hpp>
 #include <licenseseat/events.hpp>
 #include <licenseseat/json.hpp>
@@ -94,9 +95,9 @@ static Color CacheBadgeColor(const std::string& status, Color cached_color) {
 }
 
 static std::optional<std::string> EnvValue(const char* name) {
-    const char* value = std::getenv(name);
-    if (value == nullptr || value[0] == '\0') return std::nullopt;
-    return std::string(value);
+    auto value = licenseseat_example::environment(name);
+    if (value && value->empty()) return std::nullopt;
+    return value;
 }
 
 static std::string EnvOr(const char* name, const std::string& fallback) {
@@ -154,8 +155,8 @@ static std::string DemoStoragePath(const licenseseat::Config& config) {
     if (config.api_key.empty()) return {};
 
     fs::path path;
-    if (const char* override_path = std::getenv("LICENSESEAT_STORAGE_PATH")) {
-        path = override_path;
+    if (auto override_path = licenseseat_example::environment("LICENSESEAT_STORAGE_PATH")) {
+        path = *override_path;
     } else {
 #ifdef _WIN32
         auto base = EnvValue("LOCALAPPDATA");
