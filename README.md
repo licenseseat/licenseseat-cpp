@@ -34,7 +34,7 @@ The official C++ SDK for [LicenseSeat](https://licenseseat.com) – the licensin
 - **Event system** – Subscribe to license events (validation, heartbeat, revocation, network status, etc.)
 - **Thread-safe** – All public methods safe to call from multiple threads
 - **Cross-platform** – Windows, macOS, and Linux support
-- **Exception-free** – Uses `Result<T, Error>` pattern for error handling
+- **Error handling** – Check `Result<T>` before reading a value
 
 ---
 
@@ -46,22 +46,15 @@ The SDK includes zero-dependency integrations for platforms where dependency man
 
 A complete UE plugin using native `FHttpModule` and `FJsonObject`. No external dependencies.
 
+Declare `UFUNCTION() void OnLicenseChecked(const FLicenseValidationResult& Result);`
+in your game mode. After initializing the subsystem, bind the reflected
+method to the dynamic delegate. Enable features only on a valid decision.
+See the [complete game mode example](integrations/unreal/README.md#usage).
+
 ```cpp
-auto* LicenseSeat = GetGameInstance()->GetSubsystem<ULicenseSeatSubsystem>();
-
-FLicenseSeatConfig Config;
-Config.ApiKey = TEXT("your-api-key");
-Config.ProductSlug = TEXT("your-game");
-LicenseSeat->InitializeWithConfig(Config);
-
-LicenseSeat->ValidateAsync(TEXT("LICENSE-KEY"),
-    FOnValidationComplete::CreateLambda([](const FLicenseValidationResult& Result)
-    {
-        if (Result.bValid)
-        {
-            // License valid
-        }
-    }));
+FOnValidationComplete Callback;
+Callback.BindDynamic(this, &AMyGameMode::OnLicenseChecked);
+LicenseSeat->ValidateAsync(LicenseKey, Callback);
 ```
 
 **Location:** [`integrations/unreal/LicenseSeat/`](integrations/unreal/)
@@ -163,9 +156,8 @@ vcpkg install openssl
 ```bash
 cd demo
 
-# Configure runtime settings (recommended for local/dev servers)
-export LICENSESEAT_API_URL="http://localhost:YOUR_PORT/api/v1"
-export LICENSESEAT_API_KEY="pk_test_xxxxxxxx"
+# Use a dedicated test product. Missing credentials leave the demo in free mode.
+export LICENSESEAT_API_KEY="pk_test_example"
 export LICENSESEAT_PRODUCT_SLUG="synthdemo"
 
 # Configure (downloads raylib automatically via FetchContent)
@@ -175,26 +167,24 @@ cmake -B build
 cmake --build build
 
 # Run
-open build/synthdemo.app                  # macOS
+./build/synthdemo.app/Contents/MacOS/synthdemo  # macOS
 ./build/synthdemo                         # Linux
 .\build\Debug\synthdemo.exe               # Windows
 ```
 
-#### One-Line Launch
+#### Runtime settings
 
-```bash
-cd /Users/javi/GitHub/licenseseat-cpp/demo && LICENSESEAT_API_URL="http://localhost:YOUR_PORT/api/v1" LICENSESEAT_API_KEY="pk_test_..." LICENSESEAT_PRODUCT_SLUG="synthdemo" LICENSESEAT_VERIFY_SSL="false" open build/synthdemo.app
-```
+The native demo uses the hosted HTTPS API by default. Launch the executable
+from the same shell in which you set the variables. On macOS you can run
+`./build/synthdemo.app/Contents/MacOS/synthdemo` directly.
 
-The demo reads its runtime config from environment variables:
-
-- `LICENSESEAT_API_URL` - API endpoint to use. Set this for local development instead of relying on a fixed port.
-- `LICENSESEAT_API_KEY` - Publishable API key used by the demo.
-- `LICENSESEAT_PRODUCT_SLUG` - Product slug used by the demo.
-- `LICENSESEAT_STORAGE_PATH` - Override the default cache path (`/tmp/synthdemo`).
-- `LICENSESEAT_TIMEOUT_SECONDS` - HTTP timeout for the demo client.
-- `LICENSESEAT_VERIFY_SSL` - Set to `true` or `false`.
-- `LICENSESEAT_ENABLE_LEGACY_OFFLINE_TOKENS` - Optional. Set to `true` only if you want the demo to fetch deprecated offline-token fallbacks too.
+- `LICENSESEAT_API_KEY` is the publishable test key. Without a key, the free synth runs without online licensing or restoring earlier credentials.
+- `LICENSESEAT_PRODUCT_SLUG` defaults to `synthdemo`.
+- `LICENSESEAT_API_URL` selects the API endpoint. For a local HTTP server, supply a loopback URL such as `http://127.0.0.1:3000/api/v1` and explicitly set `LICENSESEAT_ALLOW_INSECURE_HTTP=true`. The client rejects remote HTTP.
+- `LICENSESEAT_VERIFY_SSL` defaults to `true`. Only a loopback endpoint can disable certificate verification.
+- `LICENSESEAT_STORAGE_PATH` overrides the per-user cache. The default separates the API endpoint and product. For an override, supply an absolute directory dedicated to the current endpoint and product. A relative path uses memory only.
+- `LICENSESEAT_TIMEOUT_SECONDS` sets the HTTP timeout.
+- `LICENSESEAT_ENABLE_LEGACY_OFFLINE_TOKENS` enables the deprecated offline-token fallback when a machine file is unavailable. Leave it unset for normal use.
 
 #### Build Options
 
@@ -274,7 +264,7 @@ include(FetchContent)
 FetchContent_Declare(
     licenseseat
     GIT_REPOSITORY https://github.com/licenseseat/licenseseat-cpp.git
-    GIT_TAG        main
+    GIT_TAG        v0.9.0
 )
 FetchContent_MakeAvailable(licenseseat)
 
@@ -284,7 +274,7 @@ target_link_libraries(your_target PRIVATE licenseseat::licenseseat)
 ### Manual Build
 
 ```bash
-git clone https://github.com/licenseseat/licenseseat-cpp.git
+git clone --branch v0.9.0 https://github.com/licenseseat/licenseseat-cpp.git
 cd licenseseat-cpp
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
@@ -322,86 +312,76 @@ That's it. No other dependencies to install.
 
 ## Quick Start
 
+Create a client for one product. Give it a private, absolute per-user data
+directory that survives restarts. A tilde in a C++ string is a literal
+character. A cache path alone does not enable offline access.
+
+The following functions run synchronously. Call them on a worker thread.
+Use `restore_pro` at startup. Call `activate_pro` only after a user asks to
+activate this installation. A successful activation reserves a seat. Check
+validation and the feature entitlement separately before enabling Pro.
+
 ```cpp
 #include <licenseseat/licenseseat.hpp>
+#include <string>
 
-int main()
-{
-    licenseseat::Config config;
-    config.api_key = "pk_live_xxx";
-    config.product_slug = "your-product";
-    config.storage_path = "~/.myapp/license";  // Enable caching
+bool restore_pro(licenseseat::Client& client) {
+    const auto restored = client.restore_license();
+    return restored.success && client.check_entitlement("pro").active;
+}
 
-    licenseseat::Client client(config);
-
-    // Restore session (handles online/offline automatically)
-    auto restore = client.restore_license();
-
-    if (restore.status == ClientStatus::Active ||
-        restore.status == ClientStatus::OfflineValid) {
-        std::cout << "Licensed!\n";
-
-        // Check entitlements
-        if (client.check_entitlement("pro").active) {
-            enable_pro_features();
-        }
-    } else {
-        // Show activation UI
-        std::string key = get_license_key_from_user();
-
-        auto result = client.activate(key);
-        if (result.is_ok()) {
-            std::cout << "Activated!\n";
-        }
+bool activate_pro(licenseseat::Client& client, const std::string& key) {
+    const auto seat = client.activate(key);
+    if (seat.is_error()) {
+        return false;
     }
-
-    return 0;
+    const auto decision = client.validate(key, client.device_id());
+    return decision.is_ok() && decision.value().valid &&
+           client.check_entitlement("pro").active;
 }
 ```
+
+An unavailable Pro feature can also mean the current plan excludes Pro.
+Keep the activation if validation fails temporarily. Give the user a way to
+retry validation without requesting another seat.
+
+### Run one example operation
+
+Build with `LICENSESEAT_BUILD_EXAMPLES=ON`. The [console example](examples/basic_usage.cpp)
+takes one command. With no arguments it prints usage without contacting the API.
+Use a dedicated test product and set these variables in the example process.
+
+| Setting | Value |
+| --- | --- |
+| `LICENSESEAT_EXAMPLE_API_KEY` | Publishable key for the test product with the required client permissions |
+| `LICENSESEAT_EXAMPLE_PRODUCT_SLUG` | Your test product slug |
+| `LICENSESEAT_EXAMPLE_STORAGE` | Absolute private cache directory for this installation |
+| `LICENSESEAT_EXAMPLE_LICENSE_KEY` | Test key for activate, validate or deactivate |
+| `LICENSESEAT_EXAMPLE_VERSION` | Installed app version when using version limits |
+
+Run `basic_usage restore` to check a saved installation, or
+`basic_usage validate` to check a key. The `activate` command requests a seat
+and validates it. The separate `deactivate` command releases that device.
+No other command requests release. Keep keys out of logs and shell history.
 
 ---
 
 ## Session Restore
 
-The SDK handles the complex startup logic for you with `restore_license()`:
+Use the result of `restore_license()` for this launch. Later, recheck the
+current decision and entitlement at the point of use. Offline restoration
+requires the [offline settings](#5-enable-offline-support-optional) below.
 
 ```cpp
-licenseseat::Config config;
-config.api_key = "pk_live_xxx";
-config.product_slug = "your-product";
-config.storage_path = "/path/to/cache";
-
-licenseseat::Client client(config);
-
-// One call handles: load cache → check network → validate or verify offline
-auto result = client.restore_license();
-
-switch (result.status) {
-    case ClientStatus::Active:
-        // Online, license valid
-        enable_full_features();
-        break;
-    case ClientStatus::OfflineValid:
-        // Offline but cached machine file (or legacy token, if enabled) is valid
-        enable_full_features();
-        show_offline_indicator();
-        break;
-    case ClientStatus::Inactive:
-        // No cached license, show activation UI
-        show_license_prompt();
-        break;
-    case ClientStatus::Invalid:
-        // License revoked or expired
-        show_reactivation_prompt();
-        break;
+const auto restored = client.restore_license();
+if (restored.success) {
+    // Check client.check_entitlement("pro").active for a paid feature.
+} else if (restored.status == licenseseat::ClientStatus::Inactive) {
+    // Offer activation if there is no saved installation.
+} else {
+    // Stay in free mode and offer a retry. Keep the saved installation.
 }
-
-// Subscribe to changes
-client.on(events::LICENSE_REVOKED, [](auto) { show_license_revoked_dialog(); });
-client.on(events::NETWORK_ONLINE, [](auto) { hide_offline_indicator(); });
 ```
-
----
 
 ## Integration Guide
 
@@ -415,7 +395,7 @@ From your [LicenseSeat Dashboard](https://licenseseat.com/dashboard):
 2. **Product Slug** — Go to Products → Click your product → Copy the slug from the URL
 
 > [!NOTE]
-> Use `pk_*` (publishable) keys in client applications. They're safe to embed. Keep `sk_*` (secret) keys server-side only.
+> Use a publishable `pk_*` key scoped to your product. Grant the operations your app uses, including activation for first use. Keep `sk_*` keys on the server.
 
 ### 2. Add the SDK
 
@@ -424,80 +404,79 @@ From your [LicenseSeat Dashboard](https://licenseseat.com/dashboard):
 include(FetchContent)
 FetchContent_Declare(licenseseat
     GIT_REPOSITORY https://github.com/licenseseat/licenseseat-cpp.git
-    GIT_TAG main)
+    GIT_TAG v0.9.0)
 FetchContent_MakeAvailable(licenseseat)
 target_link_libraries(your_target PRIVATE licenseseat::licenseseat)
 ```
 
-### 3. Initialize & Validate
+### 3. Initialize and validate
+
+The following fragments share a client and a license key from your app.
+Set any offline policy before constructing the client.
 
 ```cpp
-#include <licenseseat/licenseseat.hpp>
-
 licenseseat::Config config;
-config.api_key = "pk_live_xxxxxxxx";
+config.api_key = "pk_test_example";
 config.product_slug = "your-product";
-config.storage_path = "/path/to/cache";  // Enables offline fallback
-config.app_version = "1.0.0";
-
+config.storage_path = private_cache_directory;
+config.software_version = installed_app_version;
+config.telemetry_enabled = false;
 licenseseat::Client client(config);
 
-auto result = client.validate("XXXX-XXXX-XXXX-XXXX");
-if (result.is_ok() && result.value().valid) {
-    // License valid — enable features
-    if (client.check_entitlement("pro").active) {
-        enable_pro_mode();
-    }
+const auto decision = client.validate(license_key, client.device_id());
+if (decision.is_ok() && decision.value().valid) {
+    // Check specific entitlements before enabling paid features.
 }
 ```
 
-### 4. Activate Device (for hardware-locked licenses)
+### 4. Activate a device
+
+Use the same fingerprint for activation, validation and offline provisioning.
+The SDK generates one by default. If you supply your own, persist a stable ID
+of 8–255 bytes per installation. Shorter IDs cannot verify a machine file.
+After activation succeeds, validate the installation as in the quick start.
 
 ```cpp
-std::string device_id = licenseseat::generate_device_id();  // Auto-generated fingerprint
-auto result = client.activate("LICENSE-KEY", device_id, "User's MacBook");
-
-if (result.is_ok()) {
-    std::cout << "Activated!\n";
-} else if (result.error_code() == licenseseat::ErrorCode::SeatLimitExceeded) {
-    std::cout << "No seats available\n";
+auto attempt = client.activate_with_details(license_key);
+if (attempt.result.is_ok()) {
+    // Validate this installation.
+} else if (attempt.api_error_code == "seat_limit_exceeded") {
+    // Offer device management.
+} else {
+    // Handle the refusal or transport error without granting access.
 }
 ```
 
-### 5. Enable Offline Support (optional)
+### 5. Enable offline support (optional)
+
+Set a persistent cache directory and these fields on `config` **before**
+creating the client. Use your trusted signing key and ID.
 
 ```cpp
-client.activate("LICENSE-KEY");  // Required once: consumes the seat and binds the fingerprint
-
-// Preferred: machine files
-auto machine_file = client.checkout_machine_file("LICENSE-KEY").value();
-auto verify = client.verify_machine_file(machine_file);
-
-if (verify.is_ok() && verify.value().valid) {
-    const auto& payload = *verify.value().payload;
-    if (payload.license && client.check_entitlement("pro").active) {
-        enable_pro_mode();
-    }
-}
-
-// Legacy compatibility only: offline tokens
-auto token = client.generate_offline_token("LICENSE-KEY").value();
-auto key = client.fetch_signing_key(token.token.kid).value();
-std::string json = licenseseat::json::offline_token_to_json(token);
-save_to_disk(json, key);
+config.signing_public_key = trusted_public_key_base64;
+config.signing_key_id = trusted_key_id;
+config.offline_fallback_mode = licenseseat::OfflineFallbackMode::NetworkOnly;
+config.max_offline_days = 7;
 ```
 
-### 6. Background Validation
+After activation, confirm the signed machine file is available before
+telling users they can disconnect. Test a disconnected restart with the
+same fingerprint and storage. See [the offline flow](#offline-support).
+
+### 6. Background validation
 
 ```cpp
-// Keep license fresh with background checks
-client.start_auto_validation("LICENSE-KEY");
+#include <licenseseat/events.hpp>
 
-// Subscribe to changes
-client.on(licenseseat::events::VALIDATION_FAILED, [](auto) {
-    show_license_expired_dialog();
+// Subscribe before starting. Cancel the subscription when the view closes.
+auto subscription = client.on(licenseseat::events::VALIDATION_FAILED,
+                              [](const std::any&) {
+    // Schedule a UI update and check the current status on the app thread.
 });
+client.start_auto_validation(license_key);
 ```
+
+A failed request alone cannot tell you that a license expired.
 
 ---
 
@@ -693,32 +672,23 @@ Heartbeats are also sent automatically as part of each auto-validation cycle, so
 
 ### Validation
 
-Validation checks if a license is valid. **Important:** The API always returns HTTP 200 for validation – check the `valid` field to determine validity.
+A validation decision can arrive with HTTP 200 and `valid: false`.
+Transport, authentication and request failures can return errors instead.
+Treat both outcomes as a reason to withhold access.
 
 ```cpp
-auto result = client.validate("LICENSE-KEY");
-
-if (result.is_ok()) {
-    const auto& validation = result.value();
-
-    if (validation.valid) {
-        // License is valid and usable
-        std::cout << "Valid! Plan: " << validation.license.plan_key() << "\n";
-    } else {
-        // License exists but isn't valid for use
-        // Common codes: expired, revoked, suspended, seat_limit_exceeded
-        std::cout << "Code: " << validation.code << "\n";
-        std::cout << "Message: " << validation.message << "\n";
-    }
-
-    // License data is always available (even when invalid)
-    const auto& license = validation.license;
-    std::cout << "Key: " << license.key() << "\n";
-    std::cout << "Status: " << license_status_to_string(license.status()) << "\n";
-    std::cout << "Seats: " << license.active_seats() << "/" << license.seat_limit() << "\n";
+auto result = client.validate(license_key, client.device_id());
+if (result.is_error()) {
+    std::cerr << "Validation request failed.\n";
+} else if (!result.value().valid) {
+    // Use the documented decision code to choose the next step.
+    std::cerr << "Access denied.\n";
 } else {
-    // API error (license not found, network error, auth failed)
-    std::cerr << "Error: " << result.error_message() << "\n";
+    const auto& license = result.value().license;
+    std::cout << "Seats used: " << license.active_seats() << "\n";
+    if (license.seat_limit()) {
+        std::cout << "Seat limit: " << *license.seat_limit() << "\n";
+    }
 }
 ```
 
@@ -750,9 +720,7 @@ auto details = client.activate_with_details("LICENSE-KEY", device_id, "My MacBoo
 const auto& result = details.result;
 
 if (result.is_ok()) {
-    const auto& activation = result.value();
-    std::cout << "Activation ID: " << activation.id() << "\n";
-    std::cout << "Device: " << activation.device_name() << "\n";
+    std::cout << "Device activated. Validate access next.\n";
 } else if (details.api_error_code == "organization_limit_reached") {
     std::cerr << "This product cannot accept another activation. Contact the publisher.\n";
 } else if (details.api_error_code == "validation_failed") {
@@ -970,7 +938,10 @@ If you still need the old token path, keep the configuration above and enable it
 config.enable_legacy_offline_tokens = true;
 licenseseat::Client client(config);
 
-client.activate("LICENSE-KEY");  // Syncs machine file first, then legacy token only if needed
+const auto activated = client.activate(license_key);
+if (activated.is_ok()) {
+    // Confirm offline readiness separately before disconnecting.
+}
 ```
 
 ### Manual Storage
@@ -1019,12 +990,16 @@ If you still need portable JSON serialization for a legacy integration, use offl
 ```cpp
 #include <licenseseat/json.hpp>
 
-client.activate("LICENSE-KEY");  // Offline tokens also require an existing activation
-auto token = client.generate_offline_token("LICENSE-KEY").value();
-auto key = client.fetch_signing_key(token.token.kid).value();
-std::string token_json = licenseseat::json::offline_token_to_json(token);
-auto loaded = licenseseat::json::offline_token_from_json(token_json);
-auto verified = client.verify_offline_token(loaded, key);
+// Use a previously activated test installation and a trusted signing key.
+const auto issued = client.generate_offline_token(license_key);
+if (issued.is_ok()) {
+    const auto token_json = licenseseat::json::offline_token_to_json(issued.value());
+    const auto loaded = licenseseat::json::offline_token_from_json(token_json);
+    const auto verified = client.verify_offline_token(loaded, trusted_public_key_base64);
+    if (verified.is_ok() && verified.value()) {
+        // Continue checking the current device, product and access policy.
+    }
+}
 ```
 
 ### Pre-configured Public Key
@@ -1171,14 +1146,22 @@ sub3.cancel();
 All public methods are thread-safe. The SDK uses internal mutexes to protect shared state.
 
 ```cpp
-// Safe from multiple threads
+// Finish both operations before the client goes out of scope.
 std::thread t1([&client]() {
-    client.validate("KEY");
+    const auto decision = client.validate("KEY", client.device_id());
+    if (decision.is_error() || !decision.value().valid) {
+        // Schedule an access update on the app thread.
+    }
 });
-
 std::thread t2([&client]() {
-    bool valid = client.is_valid();
+    // This snapshot may predate the other thread's request.
+    const auto snapshot = client.get_status();
+    if (snapshot.valid) {
+        // Refresh the status display.
+    }
 });
+t1.join();
+t2.join();
 ```
 
 The JUCE adapters read a cached 64-bit deadline atomically in `isValid()`.
@@ -1189,7 +1172,7 @@ processing has stopped.
 
 ## Error Handling
 
-The SDK uses a `Result<T, Error>` pattern instead of exceptions.
+Check `Result<T>` before reading the value. For validation, also inspect `valid`.
 
 ```cpp
 auto result = client.validate("LICENSE-KEY");
@@ -1199,7 +1182,7 @@ if (result.is_ok()) {
     // Success - check validation.valid for license validity
 } else {
     // Error - network, auth, or API error
-    std::cerr << "Error: " << result.error_message() << "\n";
+    std::cerr << "Error: " << licenseseat::error_code_to_string(result.error_code()) << "\n";
 
     switch (result.error_code()) {
         case licenseseat::ErrorCode::NetworkError:

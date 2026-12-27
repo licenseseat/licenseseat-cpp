@@ -402,6 +402,24 @@ TEST(IntegrationSourceGuardTest, JuceAdaptersUseManagedCoreWithoutDetachedOwners
     EXPECT_EQ(compatibility.find("ed25519/ed25519.h"), std::string::npos);
 }
 
+TEST(IntegrationSourceGuardTest, UnrealHeaderAndExamplesUseReflectedDelegates) {
+    const auto header = read_repository_file(
+        "integrations/unreal/LicenseSeat/Source/LicenseSeat/Public/LicenseSeatSubsystem.h");
+    const auto types = read_repository_file(
+        "integrations/unreal/LicenseSeat/Source/LicenseSeat/Public/LicenseSeatTypes.h");
+    ASSERT_NE(types.find("DECLARE_DYNAMIC_DELEGATE_OneParam(FOnValidationComplete"), std::string::npos);
+    const auto generated = header.find("#include \"LicenseSeatSubsystem.generated.h\"");
+    ASSERT_NE(generated, std::string::npos);
+    EXPECT_EQ(header.rfind("#include"), generated);
+    EXPECT_EQ(header.find("FOnValidationComplete::CreateLambda"), std::string::npos);
+    for (const auto* path : {"README.md", "integrations/unreal/README.md"}) {
+        const auto example = read_repository_file(path);
+        EXPECT_EQ(example.find("FOnValidationComplete::CreateLambda"), std::string::npos) << path;
+        EXPECT_NE(example.find(".BindDynamic("), std::string::npos) << path;
+        EXPECT_NE(example.find("UFUNCTION()"), std::string::npos) << path;
+    }
+}
+
 TEST(IntegrationSourceGuardTest, UnrealRequestsKeepSecretsOutOfTargetsAndBindResponses) {
     const auto repository_root = std::filesystem::path(__FILE__).parent_path().parent_path();
     const auto source = read_repository_file(

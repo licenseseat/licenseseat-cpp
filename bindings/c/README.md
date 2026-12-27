@@ -16,8 +16,10 @@ Import `LicenseSeat.bas` in VB6 or add `LicenseSeat.pas` to a Delphi project.
 
 ## Calling from a Windows application
 
-Generate an installation ID once and persist it privately. Use that same
-fingerprint for activation, validation, release and machine-file provisioning.
+Generate a printable ASCII installation ID of 8–255 bytes once and persist it
+privately. Use that same fingerprint for activation, validation, release and
+machine-file provisioning. Initialization accepts shorter IDs, but machine-file
+verification requires at least eight bytes.
 Run the synchronous network calls away from the UI thread.
 
 Initialize one empty handle per installation session. Activate on explicit

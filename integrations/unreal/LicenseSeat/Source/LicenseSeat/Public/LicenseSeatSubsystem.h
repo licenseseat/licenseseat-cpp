@@ -3,9 +3,9 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "LicenseSeatSubsystem.generated.h"
 #include "LicenseSeatTypes.h"
 #include "Subsystems/GameInstanceSubsystem.h"
+#include "LicenseSeatSubsystem.generated.h"
 
 /**
  * LicenseSeat Game Instance Subsystem
@@ -22,8 +22,11 @@
  * Example usage:
  * @code
  * auto* Subsystem = GetGameInstance()->GetSubsystem<ULicenseSeatSubsystem>();
- * Subsystem->Initialize(Config);
- * Subsystem->ValidateAsync(LicenseKey, FOnValidationComplete::CreateLambda(...));
+ * Subsystem->InitializeWithConfig(Config);
+ * // OnLicenseChecked is a UFUNCTION taking const FLicenseValidationResult&.
+ * FOnValidationComplete Callback;
+ * Callback.BindDynamic(this, &AMyGameMode::OnLicenseChecked);
+ * Subsystem->ValidateAsync(LicenseKey, Callback);
  * @endcode
  */
 UCLASS()

@@ -28,6 +28,11 @@
 #include <licenseseat/licenseseat.hpp>
 #include <licenseseat/events.hpp>
 #include <licenseseat/json.hpp>
+#include <licenseseat/storage.hpp>
+#include <PicoSHA2/picosha2.h>
+#include <functional>
+#include <utility>
+#include <vector>
 #define WASM_DEMO_MODE 0
 #endif
 
@@ -37,7 +42,6 @@
 #include <map>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <mutex>
 #include <cmath>
@@ -47,8 +51,8 @@
 
 #define TOOL_NAME "SynthDemo"
 #define TOOL_VERSION "1.0.0"
-#define DEMO_STORAGE_PATH "/tmp/synthdemo"
 
+#if !WASM_DEMO_MODE
 static std::string ShortenMiddle(const std::string& value, size_t max_len) {
     if (value.size() <= max_len) return value;
     size_t head = max_len / 2;
@@ -135,6 +139,7 @@ static std::string FormatUnixTime(int64_t ts) {
 }
 
 static std::string ApiEndpointHost(const std::string& api_url) {
+    if (api_url.find_first_of("@?#") != std::string::npos) return "(invalid)";
     auto scheme_pos = api_url.find("://");
     size_t host_start = scheme_pos == std::string::npos ? 0 : scheme_pos + 3;
     auto path_pos = api_url.find('/', host_start);
@@ -142,32 +147,72 @@ static std::string ApiEndpointHost(const std::string& api_url) {
                                                                     : path_pos - host_start);
 }
 
-// Simple JSON string value extraction (no dependencies)
-static std::string JsonStringValue(const std::string& json, const std::string& key) {
-    std::string search = "\"" + key + "\"";
-    auto pos = json.find(search);
-    if (pos == std::string::npos) return "";
-    pos = json.find(':', pos);
-    if (pos == std::string::npos) return "";
-    pos = json.find('"', pos);
-    if (pos == std::string::npos) return "";
-    auto end = json.find('"', pos + 1);
-    if (end == std::string::npos) return "";
-    return json.substr(pos + 1, end - pos - 1);
+// Use one private profile per product and endpoint. Local development must
+// never restore a hosted session into another service, or vice versa.
+static std::string DemoStoragePath(const licenseseat::Config& config) {
+    namespace fs = std::filesystem;
+    if (config.api_key.empty()) return {};
+
+    fs::path path;
+    if (const char* override_path = std::getenv("LICENSESEAT_STORAGE_PATH")) {
+        path = override_path;
+    } else {
+#ifdef _WIN32
+        auto base = EnvValue("LOCALAPPDATA");
+        if (!base) return {};
+        path = fs::path(*base) / "LicenseSeat" / "SynthDemo";
+#elif defined(__APPLE__)
+        auto home = EnvValue("HOME");
+        if (!home) return {};
+        path = fs::path(*home) / "Library" / "Application Support" / "LicenseSeat" / "SynthDemo";
+#else
+        auto data = EnvValue("XDG_DATA_HOME");
+        if (data && fs::path(*data).is_absolute()) {
+            path = *data;
+        } else {
+            auto home = EnvValue("HOME");
+            if (!home) return {};
+            path = fs::path(*home) / ".local" / "share";
+        }
+        path /= "licenseseat/synthdemo";
+#endif
+        // PicoSHA2 ships with the SDK. No API key or license in the path.
+        path /= picosha2::hash256_hex_string(config.api_url + '\0' + config.product_slug);
+    }
+
+    path = path.lexically_normal();
+    if (!path.is_absolute() || path == path.root_path()) return {};
+    std::error_code error;
+    fs::create_directories(path, error);
+    if (error || !fs::is_directory(fs::symlink_status(path, error))) return {};
+    return path.string();
 }
 
-static int64_t JsonIntValue(const std::string& json, const std::string& key) {
-    std::string search = "\"" + key + "\"";
-    auto pos = json.find(search);
-    if (pos == std::string::npos) return 0;
-    pos = json.find(':', pos);
-    if (pos == std::string::npos) return 0;
-    while (pos < json.size() && (json[pos] == ':' || json[pos] == ' ')) pos++;
-    if (pos >= json.size() || (!isdigit(json[pos]) && json[pos] != '-')) return 0;
-    return std::stoll(json.substr(pos));
+static licenseseat::Config DemoConfig() {
+    licenseseat::Config config;
+    config.api_key = EnvOr("LICENSESEAT_API_KEY", "");
+    config.product_slug = EnvOr("LICENSESEAT_PRODUCT_SLUG", "synthdemo");
+    config.api_url = EnvOr("LICENSESEAT_API_URL", config.api_url);
+    config.timeout_seconds = EnvIntOr("LICENSESEAT_TIMEOUT_SECONDS", 3);
+    config.verify_ssl = EnvBoolOr("LICENSESEAT_VERIFY_SSL", true);
+    // The SDK enforces loopback-only use of both development switches.
+    config.allow_insecure_http = EnvBoolOr("LICENSESEAT_ALLOW_INSECURE_HTTP", false);
+    config.storage_path = DemoStoragePath(config);
+    config.enable_legacy_offline_tokens = EnvBoolOr("LICENSESEAT_ENABLE_LEGACY_OFFLINE_TOKENS", false);
+    config.app_version = TOOL_VERSION;
+    config.auto_validate_interval = 10.0;
+    config.network_recheck_interval = 5.0;
+    config.heartbeat_interval = 10;
+    return config;
 }
 
-#if !WASM_DEMO_MODE
+static bool HasCacheFile(const std::string& root, const char* filename) {
+    namespace fs = std::filesystem;
+    if (!fs::path(root).is_absolute()) return false;
+    std::error_code error;
+    return fs::is_regular_file(fs::symlink_status(fs::path(root) / filename, error));
+}
+
 struct MachineFileInfo {
     bool loaded = false;
     bool verified = false;
@@ -176,9 +221,8 @@ struct MachineFileInfo {
     int64_t ttl = 0;
     std::string issued;
     std::string expiry;
-    std::string license_key;
+    bool has_license = false;
     std::string fingerprint;
-    std::string certificate_preview;
     // Decrypted payload fields
     int64_t iat = 0;
     int64_t exp = 0;
@@ -193,76 +237,41 @@ struct MachineFileInfo {
     std::vector<licenseseat::Entitlement> entitlements;
 };
 
-static MachineFileInfo LoadMachineFileInfo(const std::string& storage_path, licenseseat::Client* sdk) {
+static MachineFileInfo LoadMachineFileInfo(licenseseat::FileStorage* storage, licenseseat::Client* sdk) {
     MachineFileInfo info;
-    auto path = std::filesystem::path(storage_path) / "licenseseat_machine_file.json";
-    if (!std::filesystem::exists(path)) return info;
+    if (!storage || !sdk) return info;
 
-    std::ifstream file(path);
-    if (!file.is_open()) return info;
+    auto file = storage->get_machine_file();
+    if (!file) return info;
+    info.loaded = true;
+    info.algorithm = file->algorithm;
+    info.ttl = file->ttl;
+    info.has_license = !file->license_key.empty();
+    info.fingerprint = file->fingerprint;
+    if (file->issued_at) info.issued = licenseseat::json::format_timestamp(*file->issued_at);
+    if (file->expires_at) info.expiry = licenseseat::json::format_timestamp(*file->expires_at);
 
-    std::string content((std::istreambuf_iterator<char>(file)),
-                         std::istreambuf_iterator<char>());
-
-    try {
-        auto j = nlohmann::json::parse(content);
-        info.loaded = true;
-
-        // Parse flat JSON structure (stored format)
-        info.algorithm = j.value("algorithm", "");
-        info.ttl = j.value("ttl", int64_t{0});
-        info.license_key = j.value("license_key", "");
-        info.fingerprint = j.value("fingerprint", "");
-        info.issued = j.value("issued_at", "");
-        info.expiry = j.value("expires_at", "");
-
-        // Certificate preview
-        std::string cert = j.value("certificate", "");
-        if (!cert.empty()) {
-            auto start = cert.find('\n');
-            if (start != std::string::npos) start++;
-            else start = 0;
-            info.certificate_preview = cert.substr(start, std::min(size_t(50), cert.size() - start));
-            if (cert.size() > start + 50) info.certificate_preview += "...";
-        }
-
-        // Build MachineFile struct for verification
-        licenseseat::MachineFile mf;
-        mf.certificate = cert;
-        mf.algorithm = info.algorithm;
-        mf.ttl = info.ttl;
-        mf.license_key = info.license_key;
-        mf.fingerprint = info.fingerprint;
-
-        // Verify to get decrypted payload
-        if (sdk && !cert.empty()) {
-            auto result = sdk->verify_machine_file(mf);
-            if (result.is_ok() && result.value().payload) {
-                info.verified = true;
-                auto& p = *result.value().payload;
-                info.iat = p.iat;
-                info.exp = p.exp;
-                info.nbf = p.nbf;
-                info.payload_ttl = p.ttl;
-                info.grace_period = p.grace_period;
-                info.machine_id = p.machine_id;
-                info.device_name = p.device_name;
-                info.platform = p.platform;
-                info.key_id = p.key_id;
-                info.metadata = p.metadata;
-                if (p.license) {
-                    info.entitlements = p.license->active_entitlements();
-                }
-            }
-        }
-    } catch (...) {
-        info.loaded = false;
+    auto result = sdk->verify_machine_file(*file);
+    if (result.is_ok() && result.value().valid && result.value().payload) {
+        info.verified = true;
+        const auto& p = *result.value().payload;
+        info.iat = p.iat;
+        info.exp = p.exp;
+        info.nbf = p.nbf;
+        info.payload_ttl = p.ttl;
+        info.grace_period = p.grace_period;
+        info.machine_id = p.machine_id;
+        info.device_name = p.device_name;
+        info.platform = p.platform;
+        info.key_id = p.key_id;
+        info.metadata = p.metadata;
+        if (p.license) info.entitlements = p.license->active_entitlements();
     }
-
     return info;
 }
 
 static std::string ApiEndpointPath(const std::string& api_url) {
+    if (api_url.find_first_of("@?#") != std::string::npos) return "(invalid)";
     auto scheme_pos = api_url.find("://");
     size_t host_start = scheme_pos == std::string::npos ? 0 : scheme_pos + 3;
     auto path_pos = api_url.find('/', host_start);
@@ -480,6 +489,7 @@ struct AppState {
 #if !WASM_DEMO_MODE
     std::unique_ptr<licenseseat::Client> sdk;
     licenseseat::Config sdk_config;
+    std::unique_ptr<licenseseat::FileStorage> file_cache;
 #endif
     Toast toast;
 
@@ -496,7 +506,11 @@ struct AppState {
     bool key_input_edit = false;
     bool activating = false;
     bool deactivating = false;
+#if WASM_DEMO_MODE
     char key_input[64] = "";
+#else
+    char key_input[513] = "";
+#endif
     std::string license_status;
 #if !WASM_DEMO_MODE
     std::string machine_file_status;
@@ -506,35 +520,85 @@ struct AppState {
     bool offline_token_cached = false;
     bool legacy_offline_tokens_enabled = false;
 
-    std::mutex toast_mutex;
-    std::string pending_toast_msg;
-    Color pending_toast_color = WHITE;
-    bool has_pending_toast = false;
+    bool restoring = false;
+    bool busy() const { return restoring || activating || deactivating; }
 
-    void queue_toast(const std::string& msg, Color col = WHITE) {
-        std::lock_guard<std::mutex> lock(toast_mutex);
-        pending_toast_msg = msg;
-        pending_toast_color = col;
-        has_pending_toast = true;
+    // Only the render thread touches AppState, the synth, or SDK controls.
+    // Workers own no UI references, including while Client waits for shutdown.
+    struct Updates {
+        std::mutex mutex;
+        std::vector<std::function<void(AppState&)>> pending;
+    };
+    std::shared_ptr<Updates> updates = std::make_shared<Updates>();
+    std::uint64_t session = 0;
+
+    template <class Handler>
+    auto on_main_thread(Handler handler) const {
+        return [target = std::weak_ptr<Updates>(updates), handler](auto value) {
+            if (auto queue = target.lock()) {
+                std::lock_guard<std::mutex> lock(queue->mutex);
+                queue->pending.emplace_back([handler, data = std::move(value)](AppState& ui) {
+                    handler(ui, data);
+                });
+            }
+        };
     }
 
-    void process_pending_toast() {
-        std::lock_guard<std::mutex> lock(toast_mutex);
-        if (has_pending_toast) {
-            toast.show(pending_toast_msg.c_str(), pending_toast_color);
-            has_pending_toast = false;
+    void process_updates() {
+        decltype(updates->pending) pending;
+        {
+            std::lock_guard<std::mutex> lock(updates->mutex);
+            pending.swap(updates->pending);
         }
+        // Never hold the queue lock across SDK calls. They can emit events.
+        for (auto& update : pending) update(*this);
+        if (licensed && !current_grant(license_key)) {
+            lock_pro();
+            license_status = "License no longer valid";
+        }
+    }
+
+    static bool valid_status(licenseseat::ClientStatus status) {
+        return status == licenseseat::ClientStatus::Active ||
+               status == licenseseat::ClientStatus::OfflineValid;
+    }
+
+    bool current_grant(const std::string& key) const {
+        if (!sdk || key.empty() || !valid_status(sdk->get_client_status())) return false;
+        const auto current = sdk->current_license();
+        return current && current->key() == key;
+    }
+
+    void lock_pro() {
+        licensed = false;
+        std::lock_guard<std::mutex> lock(g_synth.mtx);
+        g_synth.wave_type = WAVE_SINE;
+    }
+
+    void clear_ui() {
+        ++session;
+        restoring = activating = deactivating = false;
+        lock_pro();
+        license_key.clear();
+        std::memset(key_input, 0, sizeof(key_input));
+        license_status.clear();
+        machine_file_status.clear();
+        offline_token_status.clear();
+        offline_cache_status.clear();
+        refresh_cache_status();
+    }
+
+    void clear_local() {
+        if (sdk) sdk->reset();
+        clear_ui();
     }
 #endif
 
     void refresh_cache_status() {
 #if !WASM_DEMO_MODE
-        auto storage_root = sdk_config.storage_path.empty() ? std::string(DEMO_STORAGE_PATH)
-                                                            : sdk_config.storage_path;
-        machine_file_cached = std::filesystem::exists(
-            std::filesystem::path(storage_root) / "licenseseat_machine_file.json");
-        offline_token_cached = std::filesystem::exists(
-            std::filesystem::path(storage_root) / "licenseseat_offline_token.json");
+        const auto& root = sdk_config.storage_path;
+        machine_file_cached = HasCacheFile(root, "licenseseat_machine_file.json");
+        offline_token_cached = HasCacheFile(root, "licenseseat_offline_token.json");
 
         if (machine_file_cached) {
             machine_file_status = "Cached";
@@ -561,132 +625,184 @@ struct AppState {
 #endif
     }
 
+#if !WASM_DEMO_MODE
     void init_sdk() {
-#if WASM_DEMO_MODE
-        // No SDK init in WASM demo mode
-#else
-        licenseseat::Config config;
-        config.api_key = EnvOr("LICENSESEAT_API_KEY", "pk_test_9cXtKvf6rt2swMYJcg4ykiVyKFxFjWHri");
-        config.product_slug = EnvOr("LICENSESEAT_PRODUCT_SLUG", "synthdemo");
-        config.api_url = EnvOr("LICENSESEAT_API_URL", "https://licenseseat.com/api/v1");
-        config.timeout_seconds = EnvIntOr("LICENSESEAT_TIMEOUT_SECONDS", 3);
-        config.verify_ssl = EnvBoolOr("LICENSESEAT_VERIFY_SSL", false);
-        config.storage_path = EnvOr("LICENSESEAT_STORAGE_PATH", DEMO_STORAGE_PATH);
-        config.enable_legacy_offline_tokens =
-            EnvBoolOr("LICENSESEAT_ENABLE_LEGACY_OFFLINE_TOKENS", false);
-        config.app_version = TOOL_VERSION;
-
-        // Fast intervals for demo
-        config.auto_validate_interval = 10.0;    // 10 seconds
-        config.network_recheck_interval = 5.0;   // 5 seconds
-        config.heartbeat_interval = 10;          // 10 seconds
-
-        sdk_config = config;
-        legacy_offline_tokens_enabled = config.enable_legacy_offline_tokens;
-        sdk = std::make_unique<licenseseat::Client>(config);
+        sdk_config = DemoConfig();
+        legacy_offline_tokens_enabled = sdk_config.enable_legacy_offline_tokens;
+        if (sdk_config.api_key.empty()) {
+            license_status = "Set LICENSESEAT_API_KEY first";
+            return;
+        }
+        sdk = std::make_unique<licenseseat::Client>(sdk_config);
+        if (!sdk_config.storage_path.empty()) {
+            file_cache = std::make_unique<licenseseat::FileStorage>(sdk_config.storage_path);
+        }
         refresh_cache_status();
 
-        // Events
-        sdk->on(licenseseat::events::LICENSE_REVOKED, [this](const std::any&) {
-            licensed = false;
-            {
-                std::lock_guard<std::mutex> lock(g_synth.mtx);
-                g_synth.wave_type = WAVE_SINE;
+        using namespace licenseseat::events;
+        for (const std::string event : {LICENSE_REVOKED, VALIDATION_SUCCESS, NETWORK_ONLINE, NETWORK_OFFLINE,
+                 MACHINE_FILE_FETCHING, MACHINE_FILE_READY, MACHINE_FILE_FETCH_ERROR,
+                 MACHINE_FILE_VERIFICATION_FAILED, OFFLINE_TOKEN_FETCHING, OFFLINE_TOKEN_READY,
+                 OFFLINE_TOKEN_FETCH_ERROR}) {
+            auto post = on_main_thread([event](AppState& ui, bool denied) {
+                ui.handle_event(event, denied);
+            });
+            // Keep credentials, response bodies and offline artifacts out of the queue.
+            sdk->on(event, [post, event](const std::any& payload) {
+                post(event == MACHINE_FILE_FETCH_ERROR &&
+                     LooksLikePermissionError(EventField(payload, "error")));
+            });
+        }
+    }
+
+    void handle_event(const std::string& event, bool denied) {
+        using namespace licenseseat::events;
+        if (event == LICENSE_REVOKED) {
+            lock_pro();
+            license_status = "License revoked";
+            toast.show("License revoked!", MAROON);
+        } else if (event == VALIDATION_SUCCESS) {
+            // A background revalidation can recover after a temporary outage.
+            if (!busy() && !licensed && current_grant(license_key)) {
+                licensed = true;
+                license_status = "License restored";
             }
-            queue_toast("License revoked!", MAROON);
-        });
-        sdk->on(licenseseat::events::NETWORK_ONLINE, [this](const std::any&) {
-            queue_toast("Online", GREEN);
-        });
-        sdk->on(licenseseat::events::NETWORK_OFFLINE, [this](const std::any&) {
-            queue_toast("Offline", ORANGE);
-        });
-        sdk->on(licenseseat::events::SDK_RESET, [this](const std::any&) {
-            licensed = false;
-            machine_file_status.clear();
-            offline_token_status.clear();
-            offline_cache_status.clear();
-            refresh_cache_status();
-            {
-                std::lock_guard<std::mutex> lock(g_synth.mtx);
-                g_synth.wave_type = WAVE_SINE;
-            }
-        });
-        sdk->on(licenseseat::events::MACHINE_FILE_FETCHING, [this](const std::any&) {
+        } else if (event == NETWORK_ONLINE) {
+            toast.show("Online", GREEN);
+        } else if (event == NETWORK_OFFLINE) {
+            toast.show("Offline", ORANGE);
+        } else if (event == MACHINE_FILE_FETCHING) {
             machine_file_status = "Syncing";
             offline_cache_status = "Requesting machine file...";
-        });
-        sdk->on(licenseseat::events::MACHINE_FILE_READY, [this](const std::any&) {
-            machine_file_status = "Cached";
-            offline_cache_status = "Machine file cached";
+        } else if (event == MACHINE_FILE_READY) {
+            machine_file_status = file_cache ? "Cached" : "In memory";
+            offline_cache_status = file_cache ? "Machine file cached" : "Machine file in memory";
             refresh_cache_status();
-            queue_toast("Machine file ready", SKYBLUE);
-        });
-        sdk->on(licenseseat::events::MACHINE_FILE_FETCH_ERROR, [this](const std::any& payload) {
-            auto error = EventField(payload, "error");
-            bool permission_error = LooksLikePermissionError(error);
-            machine_file_status = permission_error ? "Denied" : "Failed";
-            offline_cache_status = legacy_offline_tokens_enabled
-                ? (permission_error
-                       ? "Machine file denied; legacy token fallback enabled"
-                       : "Machine file failed; legacy token fallback enabled")
-                : (permission_error ? "Machine file denied" : "Machine file failed");
-            queue_toast(permission_error ? "Machine file denied: check API key scopes"
-                                         : "Machine file sync failed",
-                        permission_error ? ORANGE : MAROON);
+            toast.show("Machine file ready", SKYBLUE);
+        } else if (event == MACHINE_FILE_FETCH_ERROR) {
+            machine_file_status = denied ? "Denied" : "Failed";
+            offline_cache_status = denied ? "Machine file denied" : "Machine file failed";
+            if (legacy_offline_tokens_enabled) offline_cache_status += "; legacy token fallback enabled";
+            toast.show(denied ? "Machine file denied: check API key scopes" : "Machine file sync failed",
+                       denied ? ORANGE : MAROON);
             refresh_cache_status();
-        });
-        sdk->on(licenseseat::events::MACHINE_FILE_VERIFICATION_FAILED, [this](const std::any& payload) {
+        } else if (event == MACHINE_FILE_VERIFICATION_FAILED) {
             machine_file_status = "Invalid";
-            auto code = EventField(payload, "code");
-            auto error = EventField(payload, "error");
-            offline_cache_status = !code.empty() ? ("Machine file " + code)
-                                                 : (!error.empty() ? error
-                                                                   : "Machine file verify failed");
-        });
-        sdk->on(licenseseat::events::OFFLINE_TOKEN_FETCHING, [this](const std::any&) {
-            if (!legacy_offline_tokens_enabled) return;
-            offline_token_status = "Syncing";
-            if (!machine_file_cached) {
-                offline_cache_status = "Requesting legacy token...";
+            offline_cache_status = "Machine file verify failed";
+        } else if (legacy_offline_tokens_enabled) {
+            if (event == OFFLINE_TOKEN_FETCHING) {
+                offline_token_status = "Syncing";
+                if (!machine_file_cached) offline_cache_status = "Requesting legacy token...";
+            } else if (event == OFFLINE_TOKEN_READY) {
+                offline_token_status = file_cache ? "Cached" : "In memory";
+                offline_cache_status = file_cache ? "Legacy token cached" : "Legacy token in memory";
+                refresh_cache_status();
+                toast.show("Legacy token ready", ORANGE);
+            } else if (event == OFFLINE_TOKEN_FETCH_ERROR) {
+                offline_token_status = "Failed";
+                offline_cache_status = "Legacy token fetch failed";
+                refresh_cache_status();
             }
-        });
-        sdk->on(licenseseat::events::OFFLINE_TOKEN_READY, [this](const std::any&) {
-            if (!legacy_offline_tokens_enabled) return;
-            offline_token_status = "Cached";
-            offline_cache_status = "Legacy token cached";
-            refresh_cache_status();
-            queue_toast("Legacy token ready", ORANGE);
-        });
-        sdk->on(licenseseat::events::OFFLINE_TOKEN_FETCH_ERROR, [this](const std::any&) {
-            if (!legacy_offline_tokens_enabled) return;
-            offline_token_status = "Failed";
-            offline_cache_status = "Legacy token fetch failed";
-            refresh_cache_status();
-        });
-#endif
+        }
     }
 
     void restore_on_startup() {
-#if WASM_DEMO_MODE
-        // No restore in WASM demo mode
-#else
-        // Run restore async to avoid blocking startup
-        sdk->restore_license_async([this](licenseseat::RestoreResult result) {
-            refresh_cache_status();
-            if (result.status == licenseseat::ClientStatus::Active ||
-                result.status == licenseseat::ClientStatus::OfflineValid) {
-                licensed = true;
-                if (result.license) {
-                    license_key = result.license->key();
-                    strncpy(key_input, license_key.c_str(), 63);
+        if (!sdk || !file_cache || busy()) return;
+        restoring = true;
+        sdk->restore_license_async(on_main_thread(
+            [request = ++session](AppState& ui, const licenseseat::RestoreResult& result) {
+                if (request != ui.session) return;
+                ui.restoring = false;
+                ui.refresh_cache_status();
+                if (!result.success || !valid_status(result.status) || !result.license ||
+                    !ui.current_grant(result.license->key())) {
+                    ui.lock_pro();
+                    if (result.status != licenseseat::ClientStatus::Inactive)
+                        ui.license_status = "Could not restore license";
+                    return;
                 }
-                queue_toast(result.status == licenseseat::ClientStatus::Active ? "Pro activated" : "Offline mode",
-                          result.status == licenseseat::ClientStatus::Active ? GREEN : ORANGE);
-            }
-        });
-#endif
+                ui.licensed = true;
+                ui.license_key = result.license->key();
+                bool online = result.status == licenseseat::ClientStatus::Active;
+                ui.license_status = online ? "License restored" : "Offline mode";
+                ui.toast.show(ui.license_status.c_str(), online ? GREEN : ORANGE);
+            }));
     }
+
+    void activate(const std::string& key) {
+        if (!sdk || busy() || key.empty()) return;
+        activating = true;
+        license_status = "Activating...";
+        sdk->activate_async(key, on_main_thread(
+            [request = ++session, key](AppState& ui, const licenseseat::Result<licenseseat::Activation>& result) {
+                if (request != ui.session) return;
+                if (!result.is_ok() && result.error_code() != licenseseat::ErrorCode::DeviceAlreadyActivated) {
+                    ui.activating = false;
+                    ui.license_status = licenseseat::error_code_to_string(result.error_code());
+                    return;
+                }
+
+                // An activation receipt identifies a seat. Only a separate,
+                // current validation can authorize Pro features.
+                ui.lock_pro();
+                ui.license_key = key;
+                ui.license_status = "Validating...";
+                ui.sdk->validate_async(key, ui.on_main_thread(
+                    [request, key](AppState& state, const licenseseat::Result<licenseseat::ValidationResult>& val) {
+                        if (request != state.session) return;
+                        state.activating = false;
+                        if (!val.is_ok() || !val.value().valid || val.value().license.key() != key ||
+                            !state.current_grant(key)) {
+                            state.lock_pro();
+                            state.license_status = val.is_ok() ? "License not valid"
+                                : licenseseat::error_code_to_string(val.error_code());
+                            return;
+                        }
+                        state.licensed = true;
+                        state.license_status = val.value().offline ? "Offline mode" : "Activated!";
+                        state.toast.show(val.value().offline ? "Offline mode" : "Pro unlocked!",
+                                         val.value().offline ? ORANGE : GREEN);
+                        if (!val.value().offline) {
+                            state.sdk->start_heartbeat(key);
+                            state.sdk->start_auto_validation(key);
+                        }
+                        std::memset(state.key_input, 0, sizeof(state.key_input));
+                        state.show_license_modal = false;
+                        state.key_input_edit = false;
+                    }));
+            }));
+    }
+
+    void deactivate() {
+        if (!sdk || busy()) return;
+        const std::string key = license_key.empty() ? std::string(key_input) : license_key;
+        if (key.empty()) {
+            license_status = "Enter a key to deactivate";
+            return;
+        }
+        deactivating = true;
+        license_status = "Deactivating...";
+        sdk->deactivate_async(key, on_main_thread(
+            [request = ++session](AppState& ui, const licenseseat::Result<licenseseat::Deactivation>& result) {
+                if (request != ui.session) return;
+                ui.deactivating = false;
+                if (!result.is_ok()) {
+                    ui.license_status = licenseseat::error_code_to_string(result.error_code());
+                    ui.toast.show("Deactivation failed", MAROON);
+                    return;
+                }
+                const bool absent = result.value().already_deactivated;
+                // The SDK clears only the matching seat. A blanket reset
+                // here could erase another session from the shared cache.
+                ui.clear_ui();
+                ui.license_status = absent ? "Device already removed" : "Deactivated";
+                ui.toast.show(absent ? "Device already removed" : "Device deactivated",
+                              absent ? GRAY : ORANGE);
+                ui.show_license_modal = false;
+                ui.key_input_edit = false;
+            }), sdk->fingerprint());
+    }
+#endif
 };
 
 void DrawWaveform(Rectangle bounds, Color color, float dt) {
@@ -729,6 +845,7 @@ void DrawLicenseModal(AppState& state) {
     bool enterPressed = state.key_input_edit && IsKeyPressed(KEY_ENTER);
 
     Rectangle inputBox = {(float)(x + 24), (float)(y + 60), (float)(w - 48), 36};
+#if WASM_DEMO_MODE
     if (GuiTextBox(inputBox, state.key_input, 64, state.key_input_edit)) {
         // Only toggle edit mode if not submitting with Enter
         if (!enterPressed) {
@@ -744,6 +861,46 @@ void DrawLicenseModal(AppState& state) {
             state.key_input[63] = '\0';
         }
     }
+
+#else
+    // Keep typed and restored credentials out of the renderer.
+    if (IsMouseButtonPressed(MOUSE_LEFT_BUTTON))
+        state.key_input_edit = CheckCollisionPointRec(GetMousePosition(), inputBox);
+    if (state.key_input_edit && !state.busy() && state.sdk) {
+        const bool paste = (IsKeyDown(KEY_LEFT_SUPER) || IsKeyDown(KEY_RIGHT_SUPER) ||
+                            IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL)) && IsKeyPressed(KEY_V);
+        if (paste) {
+            if (const char* text = GetClipboardText()) {
+                const auto length = std::strlen(text);
+                if (length < sizeof(state.key_input)) {
+                    std::memcpy(state.key_input, text, length + 1);
+                } else {
+                    std::memset(state.key_input, 0, sizeof(state.key_input));
+                    state.license_status = "Key too long";
+                }
+            }
+        }
+        size_t size = std::strlen(state.key_input);
+        if (size && (IsKeyPressed(KEY_BACKSPACE) || IsKeyPressedRepeat(KEY_BACKSPACE))) {
+            while (size && (static_cast<unsigned char>(state.key_input[size - 1]) & 0xc0) == 0x80)
+                state.key_input[--size] = '\0';
+            if (size) state.key_input[--size] = '\0';
+        }
+        while (int ch = GetCharPressed()) {
+            if (paste || ch < 32 || ch == 127) continue;
+            int bytes = 0;
+            const char* text = CodepointToUTF8(ch, &bytes);
+            if (!text || bytes < 1 || size + static_cast<size_t>(bytes) >= sizeof(state.key_input)) continue;
+            std::memcpy(state.key_input + size, text, bytes);
+            size += bytes;
+            state.key_input[size] = '\0';
+        }
+    }
+    const auto masked = std::string(std::min<size_t>(std::strlen(state.key_input), 24), '*');
+    DrawRectangleRec(inputBox, GetColor(0x181818ff));
+    DrawRectangleLinesEx(inputBox, 1, state.key_input_edit ? SKYBLUE : GRAY);
+    DrawText(masked.c_str(), x + 34, y + 71, 16, WHITE);
+#endif
 
     if (!state.license_status.empty()) {
         DrawText(state.license_status.c_str(), x + 24, y + 108, 16, state.licensed ? GREEN : GRAY);
@@ -784,112 +941,16 @@ void DrawLicenseModal(AppState& state) {
         state.key_input_edit = false;
     }
 #else
-    // Activate button - use async to avoid UI freeze
-    if (state.activating || state.deactivating) {
+    if (state.busy() || !state.sdk) {
         GuiSetState(STATE_DISABLED);
-        GuiButton({(float)(x + 24), (float)(y + h - 55), 90, 36}, "...");
+        GuiButton({(float)(x + 24), (float)(y + h - 55), 90, 36}, state.sdk ? "..." : "Activate");
+        GuiButton({(float)(x + 124), (float)(y + h - 55), 100, 36}, "Deactivate");
         GuiSetState(STATE_NORMAL);
-    } else if (GuiButton({(float)(x + 24), (float)(y + h - 55), 90, 36}, "Activate") || enterPressed) {
-        std::string key(state.key_input);
-        if (!key.empty() && state.sdk) {
-            state.activating = true;
-            state.license_status = "Activating...";
-            state.machine_file_status = "Syncing";
-            state.offline_token_status = state.legacy_offline_tokens_enabled ? "Missing" : "";
-            state.offline_cache_status = state.legacy_offline_tokens_enabled
-                ? "Syncing offline artifacts..."
-                : "Syncing machine file...";
-
-            // Run activation async
-            state.sdk->activate_async(key, [&state, key](licenseseat::Result<licenseseat::Activation> result) {
-                bool ok = result.is_ok() || result.error_code() == licenseseat::ErrorCode::DeviceAlreadyActivated;
-                if (ok) {
-                    // Validate async too
-                    state.sdk->validate_async(key, [&state, key](licenseseat::Result<licenseseat::ValidationResult> val) {
-                        if (val.is_ok()) {
-                            state.licensed = true;
-                            state.license_key = key;
-                            state.license_status = "Activated!";
-                            state.queue_toast("Pro unlocked!", GREEN);
-                            state.sdk->start_heartbeat(key);
-                            state.sdk->start_auto_validation(key);
-                            // Close license window on success
-                            state.show_license_modal = false;
-                            state.key_input_edit = false;
-                        } else {
-                            state.license_status = val.error_message();
-                        }
-                        state.activating = false;
-                    });
-                } else {
-                    state.license_status = result.error_message();
-                    state.activating = false;
-                }
-            });
-        }
-    }
-
-    if (state.deactivating) {
-        GuiSetState(STATE_DISABLED);
-        GuiButton({(float)(x + 124), (float)(y + h - 55), 100, 36}, "...");
-        GuiSetState(STATE_NORMAL);
-    } else if (GuiButton({(float)(x + 124), (float)(y + h - 55), 100, 36}, "Deactivate")) {
-        if (!state.sdk) {
-            return;
-        }
-
-        std::string key = state.license_key.empty() ? std::string(state.key_input) : state.license_key;
-        if (key.empty()) {
-            state.sdk->reset();
-            state.licensed = false;
-            state.license_key.clear();
-            state.license_status = "Cleared local data";
-            state.machine_file_status.clear();
-            state.offline_token_status.clear();
-            state.offline_cache_status.clear();
-            state.refresh_cache_status();
-            {
-                std::lock_guard<std::mutex> lock(g_synth.mtx);
-                g_synth.wave_type = WAVE_SINE;
-            }
-            memset(state.key_input, 0, sizeof(state.key_input));
-            state.toast.show("Local data cleared", ORANGE);
-        } else {
-            state.deactivating = true;
-            state.license_status = "Deactivating...";
-
-            state.sdk->deactivate_async(
-                key,
-                [&state](licenseseat::Result<licenseseat::Deactivation> result) {
-                    if (result.is_ok()) {
-                        const bool absent = result.value().already_deactivated;
-                        state.sdk->reset();
-                        state.licensed = false;
-                        state.license_key.clear();
-                        state.license_status =
-                            absent ? "Device already removed" : "Deactivated";
-                        state.machine_file_status.clear();
-                        state.offline_token_status.clear();
-                        state.offline_cache_status.clear();
-                        state.refresh_cache_status();
-                        {
-                            std::lock_guard<std::mutex> lock(g_synth.mtx);
-                            g_synth.wave_type = WAVE_SINE;
-                        }
-                        memset(state.key_input, 0, sizeof(state.key_input));
-                        state.queue_toast(absent ? "Device already removed" : "Device deactivated",
-                                          absent ? GRAY : ORANGE);
-                        state.show_license_modal = false;
-                        state.key_input_edit = false;
-                    } else {
-                        state.license_status = result.error_message();
-                        state.queue_toast("Deactivation failed", MAROON);
-                    }
-
-                    state.deactivating = false;
-                },
-                state.sdk->fingerprint());
-        }
+    } else {
+        if (GuiButton({(float)(x + 24), (float)(y + h - 55), 90, 36}, "Activate") || enterPressed)
+            state.activate(state.key_input);
+        if (GuiButton({(float)(x + 124), (float)(y + h - 55), 100, 36}, "Deactivate"))
+            state.deactivate();
     }
 #endif
 
@@ -901,7 +962,7 @@ void DrawLicenseModal(AppState& state) {
 
 #if !WASM_DEMO_MODE
 void DrawAdminModal(AppState& state) {
-    if (!state.show_admin_modal) return;
+    if (!state.show_admin_modal || !state.sdk) return;
 
     DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), ColorAlpha(BLACK, 0.85f));
 
@@ -942,11 +1003,11 @@ void DrawAdminModal(AppState& state) {
     row += 15;
 
     DrawText("API Key:", col1X, row, 12, LIGHTGRAY);
-    DrawText(ShortenMiddle(state.sdk_config.api_key, 12).c_str(), col1ValX, row, 12, WHITE);
+    DrawText("Configured", col1ValX, row, 12, WHITE);
     row += 15;
 
     DrawText("Storage:", col1X, row, 12, LIGHTGRAY);
-    DrawText(ShortenMiddle(state.sdk_config.storage_path, 14).c_str(), col1ValX, row, 12, WHITE);
+    DrawText(state.file_cache ? "Per-user files" : "Memory only", col1ValX, row, 12, WHITE);
     row += 15;
 
     DrawText("Timeout:", col1X, row, 12, LIGHTGRAY);
@@ -1029,8 +1090,7 @@ void DrawAdminModal(AppState& state) {
         const auto& lic = valResult.license;
 
         DrawText("Key:", col3X, row, 12, LIGHTGRAY);
-        std::string keyShort = lic.key().length() > 10 ? lic.key().substr(0, 10) + "..." : lic.key();
-        DrawText(keyShort.c_str(), col3ValX, row, 12, WHITE);
+        DrawText("Hidden", col3ValX, row, 12, WHITE);
         row += 15;
 
         DrawText("Plan:", col3X, row, 12, LIGHTGRAY);
@@ -1097,7 +1157,7 @@ void DrawAdminModal(AppState& state) {
     DrawText("KEY", col1, detailY, 10, GOLD);
     int keyY = detailY + 12;
     if (!state.license_key.empty()) {
-        DrawText(state.license_key.c_str(), col1, keyY, 10, WHITE);
+        DrawText("Hidden", col1, keyY, 10, WHITE);
     } else {
         DrawText("(none)", col1, keyY, 10, GRAY);
     }
@@ -1141,24 +1201,12 @@ void DrawAdminModal(AppState& state) {
     int btnY = y + h - 50;
 
     if (GuiButton({(float)(x + 24), (float)btnY, 130, 32}, "Clear All Data")) {
-        if (state.sdk) state.sdk->reset();
-        state.licensed = false;
-        state.license_key.clear();
-        state.license_status.clear();
-        state.machine_file_status.clear();
-        state.offline_token_status.clear();
-        state.offline_cache_status.clear();
-        state.refresh_cache_status();
-        {
-            std::lock_guard<std::mutex> lock(g_synth.mtx);
-            g_synth.wave_type = WAVE_SINE;
-        }
-        memset(state.key_input, 0, sizeof(state.key_input));
+        state.clear_local();
         state.toast.show("All data cleared", ORANGE);
     }
 
     if (GuiButton({(float)(x + 168), (float)btnY, 110, 32}, "Sync Offline")) {
-        if (state.sdk && !state.license_key.empty()) {
+        if (!state.busy() && state.current_grant(state.license_key)) {
             state.machine_file_status = "Syncing";
             state.offline_token_status = state.legacy_offline_tokens_enabled
                 ? (state.offline_token_cached ? "Cached" : "Missing")
@@ -1272,9 +1320,7 @@ void DrawMachineFileModal(AppState& state) {
 
     DrawText("Machine File", x + 20, y + 16, 18, WHITE);
 
-    auto storage_path = state.sdk_config.storage_path.empty()
-        ? std::string(DEMO_STORAGE_PATH) : state.sdk_config.storage_path;
-    auto info = LoadMachineFileInfo(storage_path, state.sdk.get());
+    auto info = LoadMachineFileInfo(state.file_cache.get(), state.sdk.get());
 
     int row = y + 45;
     int col1X = x + 20;
@@ -1285,7 +1331,9 @@ void DrawMachineFileModal(AppState& state) {
 
     if (!info.loaded) {
         DrawText("No machine file cached.", col1X, row, 12, GRAY);
-        DrawText("Activate a license and sync offline to generate one.", col1X, row + 18, 11, DARKGRAY);
+        DrawText(state.file_cache ? "Activate a license and sync offline to generate one."
+                                  : "Using memory only. Configure a private storage directory to persist files.",
+                 col1X, row + 18, 11, DARKGRAY);
     } else {
         // ENVELOPE section
         DrawText("ENVELOPE", col1X, row, 10, GOLD); row += 14;
@@ -1303,7 +1351,7 @@ void DrawMachineFileModal(AppState& state) {
         row += lineH;
 
         DrawText("License:", col1X, row, 11, LIGHTGRAY);
-        DrawText(info.license_key.c_str(), col1ValX, row, 11, SKYBLUE);
+        DrawText(info.has_license ? "Hidden" : "-", col1ValX, row, 11, SKYBLUE);
         DrawText("Fingerprint:", col2X, row, 11, LIGHTGRAY);
         DrawText(ShortenMiddle(info.fingerprint, 20).c_str(), col2ValX, row, 11, WHITE);
         row += lineH + 8;
@@ -1467,28 +1515,11 @@ int main() {
         float dt = GetFrameTime();
         state.toast.update(dt);
 #if !WASM_DEMO_MODE
-        state.process_pending_toast();
+        state.process_updates();
 #endif
 
         int w = GetScreenWidth();
         int h = GetScreenHeight();
-
-#if !WASM_DEMO_MODE
-        auto client_status = state.sdk->get_client_status();
-        bool is_currently_licensed =
-            client_status == licenseseat::ClientStatus::Active ||
-            client_status == licenseseat::ClientStatus::OfflineValid;
-        if (state.licensed != is_currently_licensed) {
-#else
-        bool is_currently_licensed = state.licensed;
-        if (false) {  // No auto-sync in WASM
-#endif
-            state.licensed = is_currently_licensed;
-            if (!state.licensed) {
-                std::lock_guard<std::mutex> lock(g_synth.mtx);
-                g_synth.wave_type = WAVE_SINE;
-            }
-        }
 
 #if WASM_DEMO_MODE
         bool modalOpen = state.show_license_modal || state.show_about_modal || state.show_help_modal;
@@ -1588,6 +1619,8 @@ int main() {
 #if !WASM_DEMO_MODE
         // SDK status dot (left of license badge)
         {
+            const auto client_status = state.sdk ? state.sdk->get_client_status()
+                                                 : licenseseat::ClientStatus::Inactive;
             Color sc = GRAY;
             if (client_status == licenseseat::ClientStatus::Active) sc = GREEN;
             else if (client_status == licenseseat::ClientStatus::OfflineValid) sc = ORANGE;
@@ -1733,13 +1766,16 @@ int main() {
         }
 
         if (GuiButton({146, (float)(bottomY + 6), 90, 36}, state.licensed ? "License" : "Activate")) {
+#if WASM_DEMO_MODE
             if (!state.license_key.empty()) strncpy(state.key_input, state.license_key.c_str(), 63);
+#endif
             state.show_license_modal = true;
         }
 
 #if !WASM_DEMO_MODE
         if (GuiButton({246, (float)(bottomY + 6), 90, 36}, "SDK Admin")) {
-            state.show_admin_modal = true;
+            if (state.sdk) state.show_admin_modal = true;
+            else state.toast.show("Set LICENSESEAT_API_KEY first", ORANGE);
         }
 #endif
 
