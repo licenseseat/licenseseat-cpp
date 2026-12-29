@@ -272,7 +272,7 @@ set(LICENSESEAT_BUILD_EXAMPLES OFF)
 FetchContent_Declare(
     licenseseat
     GIT_REPOSITORY https://github.com/licenseseat/licenseseat-cpp.git
-    GIT_TAG        v0.9.0
+    GIT_TAG        v0.9.1
 )
 FetchContent_MakeAvailable(licenseseat)
 
@@ -282,7 +282,7 @@ target_link_libraries(your_target PRIVATE licenseseat::licenseseat)
 ### Manual Build
 
 ```bash
-git clone --branch v0.9.0 https://github.com/licenseseat/licenseseat-cpp.git
+git clone --branch v0.9.1 https://github.com/licenseseat/licenseseat-cpp.git
 cd licenseseat-cpp
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DLICENSESEAT_BUILD_TESTS=OFF -DLICENSESEAT_BUILD_EXAMPLES=OFF
@@ -415,7 +415,7 @@ set(LICENSESEAT_BUILD_TESTS OFF)
 set(LICENSESEAT_BUILD_EXAMPLES OFF)
 FetchContent_Declare(licenseseat
     GIT_REPOSITORY https://github.com/licenseseat/licenseseat-cpp.git
-    GIT_TAG v0.9.0)
+    GIT_TAG v0.9.1)
 FetchContent_MakeAvailable(licenseseat)
 target_link_libraries(your_target PRIVATE licenseseat::licenseseat)
 ```
@@ -597,7 +597,7 @@ The SDK collects anonymous platform telemetry to help developers understand thei
 | Field               | Type   | Example                  | Description                                            |
 | ------------------- | ------ | ------------------------ | ------------------------------------------------------ |
 | `sdk_name`          | string | `"cpp"`                  | Always `"cpp"` for this SDK                            |
-| `sdk_version`       | string | `"0.9.0"`               | SDK version                                            |
+| `sdk_version`       | string | `"0.9.1"`               | SDK version                                            |
 | `os_name`           | string | `"macOS"`                | Operating system (`"macOS"`, `"Windows"`, `"Linux"`)   |
 | `os_version`        | string | `"15.3"`                 | OS version string                                      |
 | `platform`          | string | `"native"`               | Always `"native"` for this SDK                         |

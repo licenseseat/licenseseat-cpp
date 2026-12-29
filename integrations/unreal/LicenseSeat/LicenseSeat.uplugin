@@ -1,7 +1,7 @@
 {
     "FileVersion": 3,
-    "Version": 2,
-    "VersionName": "0.9.0",
+    "Version": 3,
+    "VersionName": "0.9.1",
     "FriendlyName": "LicenseSeat",
     "Description": "Online license validation and activation for Unreal Engine applications.",
     "Category": "Licensing",

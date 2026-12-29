@@ -4,6 +4,17 @@ All notable changes to the LicenseSeat C++ SDK will be documented in this file.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-29
+
+### Fixed
+
+- A machine file with an expired embedded license now reports `license_expired`
+  when the file itself is still in date. An expired file past its grace period
+  reports `token_expired`. Inconsistent license data still reports
+  `invalid_parameter`. These cases continue to deny access.
+- When the file has no displayable signing key ID, the error now points to the
+  supported public key and key ID settings instead of a deprecated helper.
+
 ## [0.9.0] - 2026-12-27
 
 ### Upgrading from 0.8.0

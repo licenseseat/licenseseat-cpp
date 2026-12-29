@@ -2724,8 +2724,8 @@ class Client::Impl : public std::enable_shared_from_this<Client::Impl> {
             "set Config::signing_public_key to the public_key from ";
         message += displayable ? "GET " + config_.api_url + "/signing_keys/" + kid
                                : "GET " + config_.api_url +
-                                     "/signing_keys/{kid} (read the kid with "
-                                     "crypto::internal::extract_machine_file_key_id)";
+                                     "/signing_keys/{kid} using your trusted Config::signing_key_id "
+                                     "from Settings > API Keys";
         message += " (see docs/offline-integration.md)";
         return message;
     }

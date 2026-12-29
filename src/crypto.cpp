@@ -656,8 +656,14 @@ Result<MachineFilePayload> verify_machine_file(const MachineFile& machine_file,
                 ErrorCode::InvalidParameter, "Machine file expiry timestamp is inconsistent");
         }
 
+        bool included_license_expired = false;
         if (payload.license.has_value()) {
             const auto& license = *payload.license;
+            // Keep the rejection from is_valid() even if the clock crosses
+            // the expiry boundary after the file timestamp was sampled.
+            // Report expiry only after all consistency and file checks.
+            const bool usable = license.is_valid();
+            included_license_expired = !usable && license.has_started() && license.is_expired();
             if (!constant_time_equal(license.key(), license_key) ||
                 license.product().slug != payload.product_slug ||
                 license.status() != LicenseStatus::Active ||
@@ -667,7 +673,7 @@ Result<MachineFilePayload> verify_machine_file(const MachineFile& machine_file,
                   license.expires_at()->time_since_epoch() !=
                       std::chrono::seconds(*payload.license_expires_at))) ||
                 (!payload.license_expires_at.has_value() && license.expires_at().has_value()) ||
-                !license.is_valid()) {
+                (!usable && !included_license_expired)) {
                 return Result<MachineFilePayload>::error(
                     ErrorCode::InvalidParameter,
                     "Embedded machine-file license is invalid or inconsistent");
@@ -693,7 +699,8 @@ Result<MachineFilePayload> verify_machine_file(const MachineFile& machine_file,
                                                      "Machine file has expired");
         }
 
-        if (payload.license_expires_at.has_value() && now >= *payload.license_expires_at) {
+        if (included_license_expired ||
+            (payload.license_expires_at.has_value() && now >= *payload.license_expires_at)) {
             return Result<MachineFilePayload>::error(ErrorCode::LicenseExpired,
                                                      "Underlying license has expired");
         }

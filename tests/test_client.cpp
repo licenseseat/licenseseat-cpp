@@ -133,8 +133,11 @@ std::string build_machine_file_certificate(const std::string& license_key,
 MachineFile build_test_machine_file(const std::string& license_key, const std::string& fingerprint,
                                     std::string* public_key_b64_out,
                                     const std::array<unsigned char, 32>& seed = kTestSigningSeed,
-                                    std::time_t now = std::time(nullptr), int grace_seconds = 3600) {
-    const auto license_expiry = now + 86400 * 30;
+                                    std::time_t now = std::time(nullptr), int grace_seconds = 3600,
+                                    int license_seconds = 86400 * 30,
+                                    const nlohmann::json& included_overrides =
+                                        nlohmann::json::object()) {
+    const auto license_expiry = now + license_seconds;
 
     nlohmann::json payload = {
         {"meta",
@@ -172,6 +175,7 @@ MachineFile build_test_machine_file(const std::string& license_key, const std::s
                  {"plan_key", "pro"},
                  {"ends_at", json::format_timestamp(json::parse_unix_timestamp(license_expiry))},
                  {"product_slug", "test_product"}}}}})}};
+    payload["included"][0]["attributes"].update(included_overrides);
 
     MachineFile machine_file;
     machine_file.license_key = license_key;
@@ -1993,6 +1997,131 @@ TEST_F(ClientTest, UnverifiedKeyIdIsNotReflectedIntoDiagnostics) {
             << dot_result.error_message();
         EXPECT_NE(dot_result.error_message().find("/signing_keys/{kid}"), std::string::npos)
             << dot_result.error_message();
+    }
+}
+
+// An in-date machine file whose included license has expired is a renewal case, not a
+// malformed file. Access is denied either way; only the diagnostic is at stake.
+TEST_F(CustomerWorkflowReview, ExpiredIncludedLicenseIsReportedAsLicenseExpired) {
+    config_.signing_public_key = public_key_;
+    // Issued two hours ago for a day; the license ran out one hour ago.
+    const auto machine_file =
+        build_test_machine_file("KEY-123", config_.device_id, nullptr, kTestSigningSeed,
+                                std::time(nullptr) - 7200, 3600, 3600);
+    FileStorage storage(path_.string());
+    ASSERT_TRUE(storage.set_license(build_cached_license("KEY-123", config_.device_id)));
+    ASSERT_TRUE(storage.set_machine_file(machine_file));
+    server_.stop();
+
+    Client client(config_);
+    auto verified = client.verify_machine_file(machine_file);
+    ASSERT_TRUE(verified.is_ok()) << verified.error_message();
+    EXPECT_FALSE(verified.value().valid);
+    EXPECT_FALSE(verified.value().payload.has_value());
+    EXPECT_EQ(verified.value().code, "license_expired") << verified.value().message;
+
+    auto restored = client.restore_license();
+    EXPECT_FALSE(restored.success);
+    EXPECT_EQ(restored.status, ClientStatus::OfflineInvalid);
+    EXPECT_FALSE(restored.license.has_value());
+    EXPECT_NE(restored.message.find("license_expired"), std::string::npos) << restored.message;
+    EXPECT_EQ(restored.message.find("invalid_parameter"), std::string::npos) << restored.message;
+}
+
+TEST_F(CustomerWorkflowReview, MachineFilePastGraceIsStillReportedAsTokenExpired) {
+    config_.signing_public_key = public_key_;
+    // One day of validity and an hour of grace, both over; the license is in date.
+    const auto machine_file =
+        build_test_machine_file("KEY-123", config_.device_id, nullptr, kTestSigningSeed,
+                                std::time(nullptr) - 86400 - 7200, 3600);
+    FileStorage storage(path_.string());
+    ASSERT_TRUE(storage.set_license(build_cached_license("KEY-123", config_.device_id)));
+    ASSERT_TRUE(storage.set_machine_file(machine_file));
+    server_.stop();
+
+    Client client(config_);
+    auto verified = client.verify_machine_file(machine_file);
+    ASSERT_TRUE(verified.is_ok()) << verified.error_message();
+    EXPECT_FALSE(verified.value().valid);
+    EXPECT_EQ(verified.value().code, "token_expired") << verified.value().message;
+
+    auto restored = client.restore_license();
+    EXPECT_FALSE(restored.success);
+    EXPECT_EQ(restored.status, ClientStatus::OfflineInvalid);
+    EXPECT_NE(restored.message.find("token_expired"), std::string::npos) << restored.message;
+}
+
+TEST_F(CustomerWorkflowReview, InconsistentIncludedLicenseIsStillAnInvalidParameter) {
+    config_.signing_public_key = public_key_;
+    const auto now = std::time(nullptr);
+    const auto timestamp = [](std::time_t at) {
+        return json::format_timestamp(json::parse_unix_timestamp(at));
+    };
+    // Each file is in date. A mismatch wins even when the license has also expired.
+    const std::vector<nlohmann::json> overrides = {
+        {{"key", "OTHER-KEY"}},
+        {{"product_slug", "other_product"}},
+        {{"status", "suspended"}},
+        {{"ends_at", timestamp(now - 60)}},
+    };
+    Client client(config_);
+    for (const int license_seconds : {86400 * 30, 3600}) {
+        for (const auto& included : overrides) {
+            const auto machine_file =
+                build_test_machine_file("KEY-123", config_.device_id, nullptr, kTestSigningSeed,
+                                        now - 7200, 3600, license_seconds, included);
+            auto verified = client.verify_machine_file(machine_file);
+            ASSERT_TRUE(verified.is_ok()) << verified.error_message();
+            EXPECT_FALSE(verified.value().valid) << included;
+            EXPECT_EQ(verified.value().code, "invalid_parameter")
+                << included << " license_seconds=" << license_seconds;
+        }
+    }
+
+    // An unexpired license that has not started yet stays denied too.
+    const auto not_started = build_test_machine_file(
+        "KEY-123", config_.device_id, nullptr, kTestSigningSeed, now - 7200, 3600, 86400 * 30,
+        {{"starts_at", timestamp(now + 86400)}});
+    auto verified = client.verify_machine_file(not_started);
+    ASSERT_TRUE(verified.is_ok()) << verified.error_message();
+    EXPECT_FALSE(verified.value().valid);
+    EXPECT_EQ(verified.value().code, "invalid_parameter") << verified.value().message;
+}
+
+// The key id is unusable in a URL here, so the remedy cannot name it. It must still be the
+// documented pin, not the deprecated crypto::internal alias or another online key fetch.
+TEST_F(CustomerWorkflowReview, NoPublicKeyRemedyWithoutDisplayableKeyIdRecommendsPinning) {
+    const nlohmann::json envelope = {{"enc", "YQ.YQ.YQ"},
+                                     {"sig", std::string(86, 'A')},
+                                     {"alg", "aes-256-gcm+ed25519"},
+                                     {"kid", "../unusual kid"}};
+    const auto dump = envelope.dump();
+    MachineFile machine_file;
+    machine_file.license_key = "KEY-123";
+    machine_file.fingerprint = config_.device_id;
+    machine_file.certificate = wrap_machine_file_certificate(
+        crypto::base64_encode(std::vector<uint8_t>(dump.begin(), dump.end())));
+    FileStorage storage(path_.string());
+    ASSERT_TRUE(storage.set_license(build_cached_license("KEY-123", config_.device_id)));
+    ASSERT_TRUE(storage.set_machine_file(machine_file));
+    server_.stop();
+
+    Client client(config_);
+    auto verified = client.verify_machine_file(machine_file);
+    ASSERT_TRUE(verified.is_error());
+    EXPECT_EQ(verified.error_code(), ErrorCode::MissingParameter);
+
+    auto restored = client.restore_license();
+    EXPECT_FALSE(restored.success);
+    EXPECT_EQ(restored.status, ClientStatus::OfflineInvalid);
+    EXPECT_NE(restored.message.find("no_public_key"), std::string::npos) << restored.message;
+
+    for (const auto& message : {verified.error_message(), restored.message}) {
+        EXPECT_NE(message.find("Config::signing_public_key"), std::string::npos) << message;
+        EXPECT_NE(message.find("docs/offline-integration.md"), std::string::npos) << message;
+        EXPECT_EQ(message.find("unusual kid"), std::string::npos) << message;
+        EXPECT_EQ(message.find("crypto::internal"), std::string::npos) << message;
+        EXPECT_EQ(message.find("fetch_signing_key"), std::string::npos) << message;
     }
 }
 

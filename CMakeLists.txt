@@ -5,7 +5,7 @@ if(POLICY CMP0091)
 endif()
 
 project(licenseseat
-    VERSION 0.9.0
+    VERSION 0.9.1
     DESCRIPTION "C++ SDK for LicenseSeat licensing API"
     HOMEPAGE_URL "https://github.com/licenseseat/licenseseat-cpp"
     LANGUAGES CXX C

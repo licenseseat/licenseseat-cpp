@@ -1,6 +1,6 @@
 # C++ offline integration
 
-This guide covers the v0.9.0 API with application-pinned signing keys. Keep the
+This guide covers the v0.9.1 API with application-pinned signing keys. Keep the
 trusted public key in your application's configuration so it can verify licenses
 without an internet connection, including after a restart.
 
@@ -35,6 +35,16 @@ Keep this configuration, product, cache path and device fingerprint consistent a
 restarts. Offline support defaults to disabled; setting only `storage_path` is insufficient.
 Thirty days is a local maximum, not a promise that an expired/revoked artifact remains
 usable for that long. Verification also checks signed artifact and license expiry.
+
+### Diagnosing a failed restore
+
+Check the device clock first. For a machine file, `license_expired` means
+the underlying license has reached its end. Downloading another file cannot
+extend that term. If the file itself is past its expiry and grace period,
+`token_expired` means the app needs a fresh file for a still-valid license.
+In 0.9.0, an expired embedded license could instead report
+`invalid_parameter`. In 0.9.1, inconsistent license details still return
+that error. Check that the file belongs to this installation.
 
 ## Online provisioning, then offline restart
 
